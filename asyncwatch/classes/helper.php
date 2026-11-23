@@ -172,6 +172,27 @@ class helper {
     // -------------------------------------------------------------------------
 
     /**
+     * Completion states that count as "done" for a part: Moodle's
+     * COMPLETION_COMPLETE (1) and COMPLETION_COMPLETE_PASS (2). Literal
+     * values so this works without completionlib loaded (e.g. in cron).
+     *
+     * COMPLETION_COMPLETE_FAIL (3) and COMPLETION_COMPLETE_FAIL_HIDDEN (4)
+     * mean the activity's own completion conditions were NOT met (it
+     * required a passing grade and the learner failed). Moodle's course
+     * completion treats those as not done, so this plugin does too.
+     * Previously ">= 1" counted them as done — fixed following external
+     * review (Nov 2026).
+     */
+    public const DONE_COMPLETION_STATES = [1, 2];
+
+    /**
+     * True if a course_modules_completion.completionstate counts as done.
+     */
+    public static function is_completion_done(int $state): bool {
+        return in_array($state, self::DONE_COMPLETION_STATES, true);
+    }
+
+    /**
      * Calculate how many parts a user has fully completed.
      *
      * A part is "complete" when ALL activities assigned to it have their
@@ -200,7 +221,7 @@ class helper {
         $completions = $DB->get_records_sql($sql, ['courseid' => $courseid, 'userid' => $userid]);
         $done_cmids  = [];
         foreach ($completions as $c) {
-            if ($c->completionstate >= 1) { // 1 = COMPLETION_COMPLETE
+            if (self::is_completion_done((int)$c->completionstate)) {
                 $done_cmids[(int)$c->coursemoduleid] = true;
             }
         }
@@ -277,7 +298,7 @@ class helper {
         // Build completion map: [userid][cmid] => true
         $done = [];
         foreach ($comp_rows as $row) {
-            if ((int)$row->completionstate >= 1) {
+            if (self::is_completion_done((int)$row->completionstate)) {
                 $done[(int)$row->userid][(int)$row->coursemoduleid] = true;
             }
         }
@@ -1658,6 +1679,33 @@ class helper {
      */
     public static function profile_field_takes_count(\stdClass $meta): bool {
         return in_array($meta->datatype, ['text', 'textarea'], true);
+    }
+
+    /**
+     * Why a COURSE rule may not write to this profile field right now, or
+     * null if it may. The single check used by both the scheduled task
+     * (at the moment of writing) and the course rule form (on save), so
+     * the admin allowlist and field locking are enforced at runtime, not
+     * only when the rule was first set up.
+     *
+     * Cross-course rules don't use this: they can only be set up by site
+     * admins, who may deliberately choose any field, locked or not.
+     *
+     * @return string|null 'notallowed', 'locked', or null
+     */
+    public static function course_profile_field_block_reason(string $shortname): ?string {
+        global $DB;
+        if ($shortname === '') {
+            return null;
+        }
+        if (!in_array($shortname, self::get_course_profile_field_allowlist(), true)) {
+            return 'notallowed';
+        }
+        $locked = $DB->get_field('user_info_field', 'locked', ['shortname' => $shortname]);
+        if ($locked !== false && (int)$locked === 1) {
+            return 'locked';
+        }
+        return null;
     }
 
     /**

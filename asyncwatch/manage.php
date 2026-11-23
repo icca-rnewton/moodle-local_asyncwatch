@@ -190,7 +190,7 @@ if ($tab === 'rules' && in_array($action, ['addrule', 'editrule'])) {
         if (in_array((int)$u->id, $overseer_ids, true)) {
             continue; // Already an overseer — adding them here would do nothing.
         }
-        $extra_recipient_options[(int)$u->id] = fullname($u) . ' (' . $u->email . ')';
+        $extra_recipient_options[(int)$u->id] = s(fullname($u) . ' (' . $u->email . ')');
     }
     // Preserve an already-selected extra recipient even if no longer
     // enrolled, so editing an existing rule doesn't silently clear it.
@@ -204,7 +204,7 @@ if ($tab === 'rules' && in_array($action, ['addrule', 'editrule'])) {
                 'id, firstname, lastname, email, firstnamephonetic, lastnamephonetic, middlename, alternatename'
             );
             foreach ($missing_users as $u) {
-                $extra_recipient_options[(int)$u->id] = fullname($u) . ' (' . $u->email . ')';
+                $extra_recipient_options[(int)$u->id] = s(fullname($u) . ' (' . $u->email . ')');
             }
         }
     }

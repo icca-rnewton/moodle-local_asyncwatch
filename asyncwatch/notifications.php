@@ -51,7 +51,7 @@ $all_users = get_enrolled_users(
 );
 $user_options = [];
 foreach ($all_users as $u) {
-    $user_options[$u->id] = fullname($u) . ' (' . $u->email . ')';
+    $user_options[$u->id] = s(fullname($u) . ' (' . $u->email . ')');
 }
 
 // Anyone already saved as a recipient is still shown even if no longer
@@ -67,7 +67,7 @@ if (!empty($missing_selected)) {
         $params
     );
     foreach ($extra_users as $u) {
-        $user_options[$u->id] = fullname($u) . ' (' . $u->email . ')';
+        $user_options[$u->id] = s(fullname($u) . ' (' . $u->email . ')');
     }
 }
 

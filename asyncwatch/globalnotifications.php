@@ -52,7 +52,7 @@ $all_users = $DB->get_records_sql(
 );
 $user_options = [];
 foreach ($all_users as $u) {
-    $user_options[$u->id] = fullname($u) . ' (' . $u->email . ')';
+    $user_options[$u->id] = s(fullname($u) . ' (' . $u->email . ')');
 }
 
 $form = new global_notification_form($pageurl->out(false), ['users' => $user_options]);

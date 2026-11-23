@@ -164,7 +164,13 @@ class check_progress extends scheduled_task {
         // ── Bulk load: profile field sync state, if this rule targets one ─────
         $profile_fieldid = null;
         $profile_data    = [];
-        if (!empty($rule->profilefield)) {
+        $status_block    = empty($rule->profilefield) ? null
+            : helper::course_profile_field_block_reason($rule->profilefield);
+        if ($status_block) {
+            mtrace("  AsyncWatch: rule {$rule->id}'s profile field '{$rule->profilefield}' "
+                . ($status_block === 'locked' ? 'is locked' : 'is no longer on the course field allowlist')
+                . " — skipping sync.");
+        } else if (!empty($rule->profilefield)) {
             $profile_fieldid = helper::get_profile_field_id($rule->profilefield);
             if (!$profile_fieldid) {
                 mtrace("  AsyncWatch: rule {$rule->id} targets profile field '{$rule->profilefield}' which no longer exists — skipping sync.");
@@ -181,7 +187,7 @@ class check_progress extends scheduled_task {
 
         // ── Bulk load: parts-done field sync state, if this rule targets one ──
         list($parts_fieldid, $parts_data) = $this->load_parts_field(
-            $rule, "rule {$rule->id}", array_keys($students));
+            $rule, "rule {$rule->id}", array_keys($students), true);
 
         // ── Staff digest state ──────────────────────────────────────────────────
         // Staff notifications are one "report" email per rule per PERIOD
@@ -297,8 +303,18 @@ class check_progress extends scheduled_task {
      * @param array $userids Learners to preload existing values for
      * @return array [?int $fieldid, array $data]
      */
-    private function load_parts_field(\stdClass $rule, string $label, array $userids): array {
+    private function load_parts_field(
+        \stdClass $rule, string $label, array $userids, bool $is_course_rule = false
+    ): array {
         if (empty($rule->partsfield)) {
+            return [null, []];
+        }
+        // Course rules: enforce the admin allowlist and field locking at
+        // the moment of writing — see helper::course_profile_field_block_reason().
+        if ($is_course_rule && ($block = helper::course_profile_field_block_reason($rule->partsfield))) {
+            mtrace("  AsyncWatch: {$label}'s parts-done profile field '{$rule->partsfield}' "
+                . ($block === 'locked' ? 'is locked' : 'is no longer on the course field allowlist')
+                . " — skipping parts sync.");
             return [null, []];
         }
         $fieldid = helper::get_profile_field_id($rule->partsfield);
