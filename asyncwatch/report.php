@@ -232,6 +232,11 @@ $tabs = [
 ];
 echo $OUTPUT->tabtree($tabs, 'report');
 
+// Activities in parts that have been deleted or had completion turned off
+// since the part was set up: ignored by the progress calculation, listed
+// here so staff can decide whether to change the part or rule.
+echo helper::render_untracked_notice($courseid);
+
 if (empty($students)) {
     echo $OUTPUT->notification(get_string('noenrolments', 'local_asyncwatch'), 'info');
     echo $OUTPUT->footer();

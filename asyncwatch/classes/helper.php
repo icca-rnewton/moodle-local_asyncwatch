@@ -48,9 +48,32 @@ class helper {
      * @return array [userid => stdClass{id, firstname, lastname, email, lastaccess, ...}]
      */
     public static function get_active_learners(\context $context): array {
+        global $CFG, $DB;
         $enrolled = get_enrolled_users($context, '', 0, self::LEARNER_FIELDS, 'u.lastname ASC, u.firstname ASC', 0, 0, true);
         $staff    = get_users_by_capability($context, 'local/asyncwatch:manage', 'u.id');
-        return array_diff_key($enrolled, $staff);
+        $learners = array_diff_key($enrolled, $staff);
+
+        // Only track people holding one of the site's gradebook roles
+        // (Site administration > Grades > General settings — normally just
+        // Student), in this course or a parent context. Excluding only the
+        // manage capability left non-editing Teachers tracked as learners:
+        // they got "Behind" emails and appeared in staff reports (external
+        // review, Nov 2026). This is Moodle's own definition of who is
+        // graded, so any staff role is left out without listing it here.
+        $roleids = array_filter(array_map('intval', explode(',', (string)($CFG->gradebookroles ?? ''))));
+        if (empty($roleids) || empty($learners)) {
+            // No gradebook roles configured: nobody is graded, so nobody is
+            // tracked, rather than falling back to tracking staff.
+            return [];
+        }
+        list($rolesql, $roleparams) = $DB->get_in_or_equal($roleids, SQL_PARAMS_NAMED, 'gbr');
+        list($ctxsql, $ctxparams)   = $DB->get_in_or_equal($context->get_parent_context_ids(true), SQL_PARAMS_NAMED, 'ctx');
+        $graded = $DB->get_fieldset_sql(
+            "SELECT DISTINCT ra.userid FROM {role_assignments} ra
+              WHERE ra.roleid $rolesql AND ra.contextid $ctxsql",
+            $roleparams + $ctxparams
+        );
+        return array_intersect_key($learners, array_flip(array_map('intval', $graded)));
     }
 
     public static function get_parts(int $courseid): array {
@@ -193,6 +216,118 @@ class helper {
     }
 
     /**
+     * Activities in this course that can count towards a part right now:
+     * they still exist (not deleted or being deleted) and have completion
+     * tracking turned on. Returns cmid => true.
+     *
+     * Parts are only ever built from tracked activities, but nothing stops
+     * an activity being deleted or having completion switched off later.
+     * Such an activity can never be completed, so a part containing it
+     * could never be done and the whole course would go Behind at the
+     * deadline (external review, Nov 2026). Progress calculations ignore
+     * those activities instead, and the report highlights them (see
+     * get_untracked_part_activities()) so staff can decide what to do.
+     */
+    public static function get_trackable_cmids(int $courseid): array {
+        global $DB;
+        $ids = $DB->get_fieldset_sql(
+            "SELECT id FROM {course_modules}
+              WHERE course = ? AND completion <> 0 AND deletioninprogress = 0",
+            [$courseid]
+        );
+        return array_fill_keys(array_map('intval', $ids), true);
+    }
+
+    /**
+     * Whether a part is done for one learner. Deleted / untracked
+     * activities are ignored; a part left with nothing to track counts as
+     * done for everyone, so it can never wrongly hold a learner back.
+     *
+     * @param int[] $cmids The part's activities
+     * @param array $trackable cmid => true, from get_trackable_cmids()
+     * @param array $user_done cmid => true for activities this learner has done
+     */
+    public static function part_is_done(array $cmids, array $trackable, array $user_done): bool {
+        foreach ($cmids as $cmid) {
+            if (!empty($trackable[$cmid]) && empty($user_done[$cmid])) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Every activity in this course's parts that is being ignored because
+     * it has been deleted, isn't in this course, or has completion turned
+     * off. For the warning on the report pages. Ordered as the parts are.
+     *
+     * @return array of stdClass{partname, cmid, reason ('missing'|'nocompletion'), activityname (only when it still exists)}
+     */
+    public static function get_untracked_part_activities(int $courseid): array {
+        global $DB;
+        // pa.id first: get_records_sql keys on the first column.
+        $rows = $DB->get_records_sql(
+            "SELECT pa.id, pa.cmid, p.name AS partname, cm.id AS cmexists,
+                    cm.completion, cm.deletioninprogress
+               FROM {asyncwatch_part_activities} pa
+               JOIN {asyncwatch_parts} p ON p.id = pa.partid
+          LEFT JOIN {course_modules} cm ON cm.id = pa.cmid AND cm.course = p.courseid
+              WHERE p.courseid = ?
+           ORDER BY p.sortorder, p.id, pa.id",
+            [$courseid]
+        );
+        $modinfo = null;
+        $out = [];
+        foreach ($rows as $r) {
+            if (empty($r->cmexists) || !empty($r->deletioninprogress)) {
+                $reason = 'missing';
+            } else if ((int)$r->completion === 0) {
+                $reason = 'nocompletion';
+            } else {
+                continue;
+            }
+            $name = null;
+            if ($reason === 'nocompletion') {
+                try {
+                    $modinfo = $modinfo ?? get_fast_modinfo($courseid);
+                    $name = $modinfo->get_cm((int)$r->cmid)->get_formatted_name();
+                } catch (\Throwable $e) {
+                    $name = null;
+                }
+            }
+            $out[] = (object)['partname' => format_string($r->partname), 'cmid' => (int)$r->cmid,
+                'reason' => $reason, 'activityname' => $name];
+        }
+        return $out;
+    }
+
+    /**
+     * The report pages' warning listing ignored activities, or '' if none.
+     *
+     * @param string|null $coursename Shown as a heading (cross-course report), already formatted
+     */
+    public static function render_untracked_notice(int $courseid, ?string $coursename = null): string {
+        global $OUTPUT;
+        $items = self::get_untracked_part_activities($courseid);
+        if (empty($items)) {
+            return '';
+        }
+        $lines = [];
+        foreach ($items as $it) {
+            $a = (object)['part' => $it->partname, 'activity' => $it->activityname, 'cmid' => $it->cmid];
+            $lines[] = \html_writer::tag('li', s(get_string('untracked_' . $it->reason, 'local_asyncwatch', $a)));
+        }
+        $partsurl = new \moodle_url('/local/asyncwatch/manage.php', ['courseid' => $courseid, 'tab' => 'parts']);
+        $html = \html_writer::tag('strong', $coursename !== null
+                ? get_string('untracked_heading_course', 'local_asyncwatch', $coursename)
+                : get_string('untracked_heading', 'local_asyncwatch'))
+            . \html_writer::tag('ul', implode('', $lines), ['class' => 'mb-2'])
+            . \html_writer::tag('p', get_string('untracked_explain', 'local_asyncwatch'), ['class' => 'mb-1'])
+            . \html_writer::link($partsurl, get_string('untracked_review', 'local_asyncwatch'));
+        return $OUTPUT->notification($html, 'warning', false);
+    }
+
+    /**
      * Calculate how many parts a user has fully completed.
      *
      * A part is "complete" when ALL activities assigned to it have their
@@ -226,20 +361,10 @@ class helper {
             }
         }
 
+        $trackable = self::get_trackable_cmids($courseid);
         foreach ($parts as $part) {
-            $cmids = self::get_part_cmids((int)$part->id);
-            if (empty($cmids)) {
-                // Empty part – skip (treat as incomplete so it doesn't inflate count).
-                $result['parts'][$part->id] = false;
-                continue;
-            }
-            $all_done = true;
-            foreach ($cmids as $cmid) {
-                if (empty($done_cmids[$cmid])) {
-                    $all_done = false;
-                    break;
-                }
-            }
+            $cmids    = self::get_part_cmids((int)$part->id);
+            $all_done = self::part_is_done($cmids, $trackable, $done_cmids);
             $result['parts'][$part->id] = $all_done;
             if ($all_done) {
                 $result['completed']++;
@@ -303,16 +428,14 @@ class helper {
             }
         }
 
-        // Compute per-user per-part progress from memory.
+        // Compute per-user per-part progress from memory. Deleted or
+        // untracked activities are ignored — see get_trackable_cmids().
+        $trackable = self::get_trackable_cmids($courseid);
         foreach ($userids as $uid) {
             $user_done = $done[$uid] ?? [];
             foreach ($parts as $part) {
-                $cmids = $part_cmids[$part->id] ?? [];
-                if (empty($cmids)) continue;
-                $all_done = true;
-                foreach ($cmids as $cmid) {
-                    if (empty($user_done[$cmid])) { $all_done = false; break; }
-                }
+                $cmids    = $part_cmids[$part->id] ?? [];
+                $all_done = self::part_is_done($cmids, $trackable, $user_done);
                 $results[$uid]['parts'][$part->id] = $all_done;
                 if ($all_done) $results[$uid]['completed']++;
             }
@@ -1158,6 +1281,15 @@ class helper {
      *        every later run — this is what actually happened before.
      */
     /**
+     * A plugin setting, or $default only when it has never been saved.
+     * Unlike `get_config(...) ?: $default`, a saved '0' is kept.
+     */
+    private static function config_or_default(string $name, $default) {
+        $value = get_config('local_asyncwatch', $name);
+        return ($value === false || $value === '' || $value === null) ? $default : $value;
+    }
+
+    /**
      * Site-wide staff digest schedule, from admin settings. One schedule
      * for every rule's staff digest, course-level and cross-course alike
      * — deliberately not per-rule, to keep this simple to reason about.
@@ -1170,7 +1302,9 @@ class helper {
     public static function get_staff_digest_schedule(): array {
         return [
             'frequency'    => get_config('local_asyncwatch', 'staff_digest_frequency') ?: 'daily',
-            'hour'         => max(0, min(23, (int)(get_config('local_asyncwatch', 'staff_digest_hour') ?: 8))),
+            // Not `?: 8`: a saved hour of '0' (midnight) is falsy and would
+            // fall back to 8am. Only a missing setting uses the default.
+            'hour'         => max(0, min(23, (int)self::config_or_default('staff_digest_hour', 8))),
             'day_of_week'  => max(1, min(7, (int)(get_config('local_asyncwatch', 'staff_digest_day_of_week') ?: 1))),
             'day_of_month' => (string)(get_config('local_asyncwatch', 'staff_digest_day_of_month') ?: '1'),
         ];
@@ -1313,7 +1447,7 @@ class helper {
      * attached report genuinely cannot go through it. That's kept on
      * email_to_user() deliberately, not by oversight.
      */
-    public static function send_message(\stdClass $user, string $subject, string $body): bool {
+    public static function send_message(\stdClass $user, string $subject, string $body, ?int $courseid = null): bool {
         $plain = $body;
         $plain = preg_replace('/<\/p>\s*<p[^>]*>/i', "\n\n", $plain);
         $plain = preg_replace('/<p[^>]*>/i',  '',     $plain);
@@ -1334,8 +1468,18 @@ class helper {
         $message->fullmessagehtml    = $body;
         $message->smallmessage       = $subject;
         $message->notification       = 1;
-        $message->contexturl         = (new \moodle_url('/local/asyncwatch/report.php'))->out(false);
-        $message->contexturlname     = get_string('pluginname', 'local_asyncwatch');
+        // Learners can't open the AsyncWatch report (it needs viewreport),
+        // so link to somewhere they can: the course for a course rule, their
+        // Dashboard for a cross-course rule. Previously this pointed at
+        // report.php with no course id, an error page (external review).
+        if ($courseid) {
+            $message->courseid       = $courseid;
+            $message->contexturl     = (new \moodle_url('/course/view.php', ['id' => $courseid]))->out(false);
+            $message->contexturlname = get_string('notification_link_course', 'local_asyncwatch');
+        } else {
+            $message->contexturl     = (new \moodle_url('/my/'))->out(false);
+            $message->contexturlname = get_string('myhome');
+        }
 
         return (bool)message_send($message);
     }

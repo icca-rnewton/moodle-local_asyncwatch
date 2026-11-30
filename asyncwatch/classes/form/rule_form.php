@@ -48,6 +48,17 @@ class rule_form extends \moodleform {
         for ($i = 1; $i <= max(1, $total_parts); $i++) {
             $options[$i] = $i . ' of ' . (int)$total_parts;
         }
+        // A rule saved when there were more parts keeps its value visible,
+        // flagged, rather than the select silently dropping to "1 of N"
+        // and a plain Save storing 1. validation() then asks for a change.
+        if ($ruleid) {
+            global $DB;
+            $stored = (int)$DB->get_field('asyncwatch_rules', 'parts_required', ['id' => $ruleid]);
+            if ($stored > $total_parts) {
+                $options[$stored] = get_string('parts_required_toomany_option', 'local_asyncwatch',
+                    (object)['required' => $stored, 'total' => (int)$total_parts]);
+            }
+        }
         $mform->addElement('select', 'parts_required',
             get_string('parts_required', 'local_asyncwatch'), $options);
         $mform->setType('parts_required', PARAM_INT);
@@ -332,6 +343,16 @@ require([], function() {
     public function validation($data, $files): array {
         global $DB;
         $errors = parent::validation($data, $files);
+
+        // 1 <= parts required <= parts available (parts can be deleted after
+        // a rule is saved).
+        $total_parts = (int)($this->_customdata['total_parts'] ?? 0);
+        $required    = (int)($data['parts_required'] ?? 0);
+        if ($total_parts < 1) {
+            $errors['parts_required'] = get_string('parts_required_noparts', 'local_asyncwatch');
+        } else if ($required < 1 || $required > $total_parts) {
+            $errors['parts_required'] = get_string('parts_required_range', 'local_asyncwatch', $total_parts);
+        }
 
         if (empty(trim($data['name'] ?? ''))) {
             $errors['name'] = get_string('required');

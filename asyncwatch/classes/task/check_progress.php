@@ -744,7 +744,7 @@ class check_progress extends scheduled_task {
         $body    = self::render_template($tpl->learner_body ?? '', $vars, true);
         if (!$subject || !$body) return;
 
-        if (helper::send_message($user, $subject, $body)) {
+        if (helper::send_message($user, $subject, $body, (int)$course->id)) {
             helper::record_notification((int)$rule->id, (int)$user->id, 'breach', $now);
             $already_sent[$key] = true;
             mtrace("  AsyncWatch: breach email → learner {$user->id} rule {$rule->id}");
@@ -773,7 +773,7 @@ class check_progress extends scheduled_task {
         $body    = self::render_template($tpl->learner_warning_body ?? '', $vars, true);
         if (!$subject || !$body) return;
 
-        if (helper::send_message($user, $subject, $body)) {
+        if (helper::send_message($user, $subject, $body, (int)$course->id)) {
             helper::record_notification((int)$rule->id, (int)$user->id, 'warning', $now);
             $already_sent[$key] = true;
             mtrace("  AsyncWatch: warning email → learner {$user->id} rule {$rule->id}");

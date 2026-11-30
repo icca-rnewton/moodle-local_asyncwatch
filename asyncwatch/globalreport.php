@@ -35,11 +35,15 @@ $all_rules = helper::get_global_rules();
 //    check_progress.php uses for per-course rules) ─────────────────────────
 $all_rows        = [];
 $all_users_index = []; // [userid => user] — for the "filter by learner" dropdown
+$report_courseids = []; // every course any rule uses — for the ignored-activities warning
 
 foreach ($all_rules as $rule) {
     $ruleid    = (int)$rule->id;
     $courseids = helper::get_global_rule_courseids($ruleid);
     if (empty($courseids)) continue;
+    foreach ($courseids as $cid) {
+        $report_courseids[(int)$cid] = true;
+    }
 
     $users = helper::get_global_rule_users($ruleid);
     if (empty($users)) continue;
@@ -142,6 +146,14 @@ $tabs = [
     new tabobject('globalnotifications', new moodle_url('/local/asyncwatch/globalnotifications.php'), get_string('tab_globalnotifications', 'local_asyncwatch')),
 ];
 echo $OUTPUT->tabtree($tabs, 'globalreport');
+
+// Same warning as the course report, per course these rules use.
+foreach (array_keys($report_courseids) as $cid) {
+    $crec = $DB->get_record('course', ['id' => $cid], 'fullname');
+    if ($crec) {
+        echo helper::render_untracked_notice($cid, format_string($crec->fullname));
+    }
+}
 
 if (empty($all_rules)) {
     echo $OUTPUT->notification(get_string('noglobalrules', 'local_asyncwatch'), 'info');
