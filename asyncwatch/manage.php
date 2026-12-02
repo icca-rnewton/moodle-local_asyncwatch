@@ -350,11 +350,13 @@ if ($tab === 'parts') {
                 html_writer::checkbox('selectall_parts', '1', false, '', ['id' => 'selectall-parts', 'title' => get_string('selectall')]),
                 get_string('partname',       'local_asyncwatch'),
                 get_string('partactivities', 'local_asyncwatch'),
+                get_string('audit_col',      'local_asyncwatch'),
                 get_string('actions'),
             ];
             $table->attributes['class'] = 'generaltable';
 
             $i = 1;
+            $audit_names = helper::get_audit_names($parts);
             foreach ($parts as $part) {
                 $cmids      = helper::get_part_cmids((int)$part->id);
                 $edit_url   = new moodle_url($baseurl, ['action' => 'editpart',   'id' => $part->id]);
@@ -376,6 +378,7 @@ if ($tab === 'parts') {
                     html_writer::checkbox('bulkids[]', $part->id, false, '', ['class' => 'bulk-checkbox-parts']),
                     $name_cell,
                     count($cmids) . ' ' . get_string('activities'),
+                    helper::format_audit_cell($part, $audit_names),
                     $actions,
                 ];
                 $i++;
@@ -429,10 +432,12 @@ if ($tab === 'rules') {
                 get_string('rule_enabled',       'local_asyncwatch'),
                 get_string('notify_breach_col',  'local_asyncwatch'),
                 get_string('notify_warning_col', 'local_asyncwatch'),
+                get_string('audit_col',          'local_asyncwatch'),
                 get_string('actions'),
             ];
             $table->attributes['class'] = 'generaltable';
 
+            $audit_names = helper::get_audit_names($rules);
             foreach ($rules as $rule) {
                 $edit_url   = new moodle_url($baseurl, ['action' => 'editrule',   'id' => $rule->id]);
                 $delete_url = new moodle_url($baseurl, ['action' => 'deleterule', 'id' => $rule->id, 'sesskey' => sesskey()]);
@@ -486,6 +491,7 @@ if ($tab === 'rules') {
                     $rule->enabled ? '✓' : '✗',
                     $breach_cell,
                     $warning_cell,
+                    helper::format_audit_cell($rule, $audit_names),
                     $actions,
                 ];
             }

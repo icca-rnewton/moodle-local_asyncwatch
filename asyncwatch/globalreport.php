@@ -102,6 +102,9 @@ foreach ($all_rules as $rule) {
             'done'         => $done,
             'total'        => $total,
             'status'       => $status,
+            'parts'        => $prog['parts'] ?? [],
+            'part_times'   => $prog['part_times'] ?? [],
+            'met'          => helper::rule_met_time($prog['parts'] ?? [], $prog['part_times'] ?? [], (int)$rule->parts_required),
             'lastaccess'   => $user->lastaccess,
             'eff_deadline' => $eff_deadline,
             'has_override' => $eff['override'] !== null,
@@ -373,13 +376,14 @@ if (empty($rows)) {
     echo $OUTPUT->notification(get_string('noresults', 'local_asyncwatch'), 'info');
 } else {
     $table = new flexible_table('asyncwatch-globalreport');
-    $table->define_columns(['rule', 'learner', 'courses', 'progress', 'status', 'lastaccess']);
+    $table->define_columns(['rule', 'learner', 'courses', 'progress', 'status', 'met_on', 'lastaccess']);
     $table->define_headers([
         get_string('rulename',       'local_asyncwatch'),
         get_string('learner',        'local_asyncwatch'),
         get_string('globalrule_col_courses', 'local_asyncwatch'),
         get_string('parts_complete', 'local_asyncwatch'),
         get_string('status',         'local_asyncwatch'),
+        get_string('rule_met_on',    'local_asyncwatch'),
         get_string('last_activity',  'local_asyncwatch'),
     ]);
     $table->define_baseurl($pageurl->out(false));
@@ -417,6 +421,10 @@ if (empty($rows)) {
             implode(', ', $row->coursenames),
             $row->done . ' / ' . $row->total,
             $badge,
+            $row->met['met']
+                ? ($row->met['time'] ? userdate($row->met['time'], $datefmt)
+                    : html_writer::tag('em', get_string('rule_met_unknown', 'local_asyncwatch'), ['class' => 'text-muted']))
+                : html_writer::tag('em', '—', ['class' => 'text-muted']),
             $row->lastaccess ? userdate($row->lastaccess, $datefmt) : html_writer::tag('em', get_string('never', 'moodle')),
         ]);
     }

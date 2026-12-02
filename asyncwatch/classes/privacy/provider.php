@@ -55,6 +55,29 @@ class provider implements
     \core_privacy\local\request\plugin\provider,
     \core_privacy\local\request\core_userlist_provider {
 
+    /** @var string[] Course-level tables with createdby / usermodified columns. */
+    const COURSE_AUDIT_TABLES = ['asyncwatch_parts', 'asyncwatch_rules'];
+
+    /**
+     * Remove users from the createdby / usermodified columns. The parts and
+     * rules themselves are course configuration and stay; only who made or
+     * changed them is forgotten (0 = unknown).
+     *
+     * @param string $table
+     * @param string $where SQL fragment selecting the rows (applied per column)
+     * @param array $params
+     * @param string|null $usersql "IN (...)" / "= ?" for the users, or null for all users
+     * @param array $userparams
+     */
+    private static function anonymise_audit(string $table, string $where, array $params,
+            ?string $usersql = null, array $userparams = []): void {
+        global $DB;
+        foreach (['createdby', 'usermodified'] as $col) {
+            $select = $where . ($usersql !== null ? " AND $col $usersql" : " AND $col <> 0");
+            $DB->set_field_select($table, $col, 0, $select, array_merge($params, $userparams));
+        }
+    }
+
     /**
      * Describe what personal data this plugin stores.
      */
@@ -81,6 +104,20 @@ class provider implements
             ],
             'privacy:metadata:asyncwatch_global_notifications'
         );
+
+        // Who created and last changed each part and rule (staff user ids).
+        foreach (['asyncwatch_parts', 'asyncwatch_rules', 'asyncwatch_global_rules'] as $table) {
+            $collection->add_database_table(
+                $table,
+                [
+                    'createdby'    => 'privacy:metadata:audit:createdby',
+                    'usermodified' => 'privacy:metadata:audit:usermodified',
+                    'timecreated'  => 'privacy:metadata:audit:timecreated',
+                    'timemodified' => 'privacy:metadata:audit:timemodified',
+                ],
+                'privacy:metadata:' . $table
+            );
+        }
 
         // Disclosure only — this plugin writes here but never reads it
         // back; export/delete for this table is core Moodle's own
@@ -125,6 +162,20 @@ class provider implements
             $contextlist->add_system_context();
         }
 
+        // Parts and rules this user created or last changed.
+        foreach (self::COURSE_AUDIT_TABLES as $table) {
+            $contextlist->add_from_sql(
+                "SELECT ctx.id
+                   FROM {{$table}} t
+                   JOIN {context} ctx ON ctx.instanceid = t.courseid AND ctx.contextlevel = :contextcourse
+                  WHERE t.createdby = :u1 OR t.usermodified = :u2",
+                ['contextcourse' => CONTEXT_COURSE, 'u1' => $userid, 'u2' => $userid]
+            );
+        }
+        if ($DB->record_exists_select('asyncwatch_global_rules', 'createdby = ? OR usermodified = ?', [$userid, $userid])) {
+            $contextlist->add_system_context();
+        }
+
         return $contextlist;
     }
 
@@ -142,11 +193,24 @@ class provider implements
                       JOIN {asyncwatch_rules} r ON r.id = n.ruleid
                      WHERE r.courseid = :courseid AND n.userid <> 0";
             $userlist->add_from_sql('userid', $sql, ['courseid' => $context->instanceid]);
+
+            foreach (self::COURSE_AUDIT_TABLES as $table) {
+                foreach (['createdby', 'usermodified'] as $col) {
+                    $userlist->add_from_sql($col,
+                        "SELECT $col FROM {{$table}} WHERE courseid = :courseid AND $col <> 0",
+                        ['courseid' => $context->instanceid]);
+                }
+            }
         }
 
         if ($context->contextlevel === CONTEXT_SYSTEM) {
             $sql = "SELECT userid FROM {asyncwatch_global_notifications} WHERE userid <> 0";
             $userlist->add_from_sql('userid', $sql, []);
+
+            foreach (['createdby', 'usermodified'] as $col) {
+                $userlist->add_from_sql($col,
+                    "SELECT $col FROM {asyncwatch_global_rules} WHERE $col <> 0", []);
+            }
         }
     }
 
@@ -171,6 +235,14 @@ class provider implements
                       ORDER BY n.timesent ASC";
                 $rows = $DB->get_records_sql($sql, ['userid' => $userid, 'courseid' => $context->instanceid]);
                 self::export_notification_rows($context, $rows);
+
+                $items = [];
+                foreach (self::COURSE_AUDIT_TABLES as $table) {
+                    $items = array_merge($items, array_values($DB->get_records_select($table,
+                        'courseid = ? AND (createdby = ? OR usermodified = ?)',
+                        [$context->instanceid, $userid, $userid], 'id', 'id, name, createdby, usermodified, timecreated, timemodified')));
+                }
+                self::export_audit_rows($context, $items, $userid);
             }
 
             if ($context->contextlevel === CONTEXT_SYSTEM) {
@@ -181,8 +253,35 @@ class provider implements
                       ORDER BY n.timesent ASC";
                 $rows = $DB->get_records_sql($sql, ['userid' => $userid]);
                 self::export_notification_rows($context, $rows);
+
+                $items = array_values($DB->get_records_select('asyncwatch_global_rules',
+                    'createdby = ? OR usermodified = ?', [$userid, $userid], 'id',
+                    'id, name, createdby, usermodified, timecreated, timemodified'));
+                self::export_audit_rows($context, $items, $userid);
             }
         }
+    }
+
+    /**
+     * Parts and rules this user created or last changed.
+     */
+    private static function export_audit_rows(\context $context, array $items, int $userid): void {
+        if (empty($items)) {
+            return;
+        }
+        $data = [];
+        foreach ($items as $item) {
+            $data[] = (object)[
+                'name'         => $item->name,
+                'created'      => (int)$item->createdby === $userid ? transform::datetime((int)$item->timecreated) : null,
+                'lastmodified' => (int)$item->usermodified === $userid ? transform::datetime((int)$item->timemodified) : null,
+            ];
+        }
+        writer::with_context($context)->export_related_data(
+            [get_string('pluginname', 'local_asyncwatch')],
+            'parts_and_rules',
+            (object)['items' => $data]
+        );
     }
 
     /**
@@ -222,10 +321,14 @@ class provider implements
                 list($insql, $params) = $DB->get_in_or_equal($ruleids);
                 $DB->delete_records_select('asyncwatch_notifications', "ruleid $insql AND userid <> 0", $params);
             }
+            foreach (self::COURSE_AUDIT_TABLES as $table) {
+                self::anonymise_audit($table, 'courseid = ?', [$context->instanceid]);
+            }
         }
 
         if ($context->contextlevel === CONTEXT_SYSTEM) {
             $DB->delete_records_select('asyncwatch_global_notifications', 'userid <> 0');
+            self::anonymise_audit('asyncwatch_global_rules', '1 = 1', []);
         }
     }
 
@@ -251,10 +354,14 @@ class provider implements
                     $params[] = $userid;
                     $DB->delete_records_select('asyncwatch_notifications', "ruleid $insql AND userid = ?", $params);
                 }
+                foreach (self::COURSE_AUDIT_TABLES as $table) {
+                    self::anonymise_audit($table, 'courseid = ?', [$context->instanceid], '= ?', [$userid]);
+                }
             }
 
             if ($context->contextlevel === CONTEXT_SYSTEM) {
                 $DB->delete_records('asyncwatch_global_notifications', ['userid' => $userid]);
+                self::anonymise_audit('asyncwatch_global_rules', '1 = 1', [], '= ?', [$userid]);
             }
         }
     }
@@ -285,10 +392,14 @@ class provider implements
                     array_merge($rparams, $uparams)
                 );
             }
+            foreach (self::COURSE_AUDIT_TABLES as $table) {
+                self::anonymise_audit($table, 'courseid = ?', [$context->instanceid], $uinsql, $uparams);
+            }
         }
 
         if ($context->contextlevel === CONTEXT_SYSTEM) {
             $DB->delete_records_select('asyncwatch_global_notifications', "userid $uinsql", $uparams);
+            self::anonymise_audit('asyncwatch_global_rules', '1 = 1', [], $uinsql, $uparams);
         }
     }
 }

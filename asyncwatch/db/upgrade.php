@@ -744,5 +744,27 @@ function xmldb_local_asyncwatch_upgrade($oldversion) {
         upgrade_plugin_savepoint(true, 2026072627, 'local', 'asyncwatch');
     }
 
+    if ($oldversion < 2026120200) {
+
+        // Who created and last changed each part and rule. 0 = unknown:
+        // nothing recorded this before, so existing rows stay 0 rather
+        // than being guessed. Changes are also written to Moodle's logs
+        // from this version (see classes/event/).
+        foreach (['asyncwatch_parts', 'asyncwatch_rules', 'asyncwatch_global_rules'] as $tablename) {
+            $table = new xmldb_table($tablename);
+            $fields = [
+                new xmldb_field('createdby', XMLDB_TYPE_INTEGER, '10', null, XMLDB_NOTNULL, null, '0', 'timemodified'),
+                new xmldb_field('usermodified', XMLDB_TYPE_INTEGER, '10', null, XMLDB_NOTNULL, null, '0', 'createdby'),
+            ];
+            foreach ($fields as $field) {
+                if (!$dbman->field_exists($table, $field)) {
+                    $dbman->add_field($table, $field);
+                }
+            }
+        }
+
+        upgrade_plugin_savepoint(true, 2026120200, 'local', 'asyncwatch');
+    }
+
     return true;
 }

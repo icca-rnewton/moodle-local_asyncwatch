@@ -251,9 +251,11 @@ if ($form) {
             get_string('rule_enabled',          'local_asyncwatch'),
             get_string('notify_breach_col',     'local_asyncwatch'),
             get_string('notify_warning_col',    'local_asyncwatch'),
+            get_string('audit_col',             'local_asyncwatch'),
             get_string('actions'),
         ];
 
+        $audit_names = helper::get_audit_names($rules);
         foreach ($rules as $rule) {
             $courseids = helper::get_global_rule_courseids((int)$rule->id);
             $course_names = [];
@@ -307,6 +309,7 @@ if ($form) {
                 $rule->enabled ? '✓' : '✗',
                 $breach_cell,
                 $warning_cell,
+                helper::format_audit_cell($rule, $audit_names),
                 $actions,
             ];
         }

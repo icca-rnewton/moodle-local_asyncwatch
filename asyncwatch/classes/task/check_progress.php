@@ -258,11 +258,11 @@ class check_progress extends scheduled_task {
             $row_status = helper::status_for_progress($rule, $done, $now, $deadline, $eff['warn_hours'] ?? 0, $eff['warn_parts_gap'] ?? null);
 
             if (!$breach_digest_sent && $want_breach_digest && $row_status === 'breach') {
-                $breach_rows[] = $this->build_csv_row($rule, $user, $done, $total_parts, 'breach', $progress['parts']);
+                $breach_rows[] = $this->build_csv_row($rule, $user, $done, $total_parts, 'breach', $progress['parts'], $progress['part_times'] ?? []);
             }
 
             if (!$warning_digest_sent && $want_warning_digest && $row_status === 'warning') {
-                $warning_rows[] = $this->build_csv_row($rule, $user, $done, $total_parts, 'warning', $progress['parts']);
+                $warning_rows[] = $this->build_csv_row($rule, $user, $done, $total_parts, 'warning', $progress['parts'], $progress['part_times'] ?? []);
             }
         }
 
@@ -279,7 +279,8 @@ class check_progress extends scheduled_task {
      * Build a report row for CSV export, matching the shape helper::csv_row() expects.
      */
     private function build_csv_row(
-        \stdClass $rule, \stdClass $user, int $done, int $total, string $status, array $partsmap
+        \stdClass $rule, \stdClass $user, int $done, int $total, string $status, array $partsmap,
+        array $parttimes = []
     ): \stdClass {
         return (object)[
             'rule'       => $rule,
@@ -288,6 +289,7 @@ class check_progress extends scheduled_task {
             'total'      => $total,
             'status'     => $status,
             'parts'      => $partsmap,
+            'part_times' => $parttimes,
             'lastaccess' => $user->lastaccess ?? 0,
         ];
     }
@@ -564,10 +566,10 @@ class check_progress extends scheduled_task {
             $row_status = helper::status_for_progress($rule, $done, $now, $deadline, $warn_hours, $parts_gap);
 
             if (!$breach_digest_sent && $want_breach_digest && $row_status === 'breach') {
-                $breach_rows[] = $this->build_global_csv_row($rule, $user, $done, $total, 'breach', $coursenames);
+                $breach_rows[] = $this->build_global_csv_row($rule, $user, $done, $total, 'breach', $coursenames, $prog['parts'] ?? [], $prog['part_times'] ?? []);
             }
             if (!$warning_digest_sent && $want_warning_digest && $row_status === 'warning') {
-                $warning_rows[] = $this->build_global_csv_row($rule, $user, $done, $total, 'warning', $coursenames);
+                $warning_rows[] = $this->build_global_csv_row($rule, $user, $done, $total, 'warning', $coursenames, $prog['parts'] ?? [], $prog['part_times'] ?? []);
             }
         }
 
@@ -580,7 +582,8 @@ class check_progress extends scheduled_task {
     }
 
     private function build_global_csv_row(
-        \stdClass $rule, \stdClass $user, int $done, int $total, string $status, array $coursenames
+        \stdClass $rule, \stdClass $user, int $done, int $total, string $status, array $coursenames,
+        array $partsmap = [], array $parttimes = []
     ): \stdClass {
         return (object)[
             'rule'        => $rule,
@@ -588,6 +591,8 @@ class check_progress extends scheduled_task {
             'done'        => $done,
             'total'       => $total,
             'status'      => $status,
+            'parts'       => $partsmap,
+            'part_times'  => $parttimes,
             'lastaccess'  => $user->lastaccess ?? 0,
             'coursenames' => $coursenames,
         ];

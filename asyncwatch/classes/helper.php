@@ -89,6 +89,140 @@ class helper {
         return $DB->get_record('asyncwatch_parts', ['id' => $partid], '*', MUST_EXIST);
     }
 
+    // -------------------------------------------------------------------------
+    // WHO CHANGED WHAT
+    // -------------------------------------------------------------------------
+
+    /**
+     * Record who created / last changed a part or rule. Only for the tables
+     * with createdby and usermodified columns (parts, course rules,
+     * cross-course rules). 0 when nobody is logged in, e.g. a CLI script.
+     */
+    private static function stamp(\stdClass $data, bool $isnew): void {
+        global $USER;
+        $userid = (int)($USER->id ?? 0);
+        $data->usermodified = $userid;
+        if ($isnew) {
+            $data->createdby = $userid;
+        }
+    }
+
+    /**
+     * Write an AsyncWatch change to Moodle's standard log (Site
+     * administration > Reports > Logs), so there is a full history of who
+     * created, changed or deleted each part, rule and override.
+     *
+     * @param string $action created | updated | deleted
+     */
+    private static function log_change(string $action, string $itemtype, int $itemid,
+            string $name, \context $context): void {
+        $class = '\\local_asyncwatch\\event\\item_' . $action;
+        $class::for_item($itemtype, $itemid, $name, $context)->trigger();
+    }
+
+    /**
+     * log_change() for an override, named after its rule and its group or
+     * cohort, e.g. "Civil Unit 1: Rule 1, group Evening". Reads the override
+     * itself, so for a delete call it before the row is removed.
+     *
+     * @param string $itemtype rule_override | rule_cohort_override | global_rule_override
+     */
+    private static function log_override_change(string $action, string $itemtype, int $overrideid): void {
+        global $DB;
+        $tables = [
+            'rule_override'        => ['asyncwatch_rule_overrides', 'asyncwatch_rules', 'groupid'],
+            'rule_cohort_override' => ['asyncwatch_rule_cohort_overrides', 'asyncwatch_rules', 'cohortid'],
+            'global_rule_override' => ['asyncwatch_global_rule_overrides', 'asyncwatch_global_rules', 'cohortid'],
+        ];
+        list($table, $ruletable, $targetcol) = $tables[$itemtype];
+        $override = $DB->get_record($table, ['id' => $overrideid]);
+        if (!$override) {
+            return;
+        }
+        $rule = $DB->get_record($ruletable, ['id' => $override->ruleid]);
+        if (!$rule) {
+            return;
+        }
+        $targetid = (int)$override->$targetcol;
+        if ($targetcol === 'groupid') {
+            $target = $DB->get_field('groups', 'name', ['id' => $targetid]);
+            $a = (object)['rule' => $rule->name, 'target' => $target !== false ? $target : $targetid];
+            $name = get_string('override_label_group', 'local_asyncwatch', $a);
+        } else {
+            $target = $DB->get_field('cohort', 'name', ['id' => $targetid]);
+            $a = (object)['rule' => $rule->name, 'target' => $target !== false ? $target : $targetid];
+            $name = get_string('override_label_cohort', 'local_asyncwatch', $a);
+        }
+        $context = isset($rule->courseid)
+            ? self::course_or_system_context((int)$rule->courseid)
+            : \context_system::instance();
+        self::log_change($action, $itemtype, $overrideid, $name, $context);
+    }
+
+    /**
+     * The course's context, or the system context if the course has gone.
+     */
+    private static function course_or_system_context(int $courseid): \context {
+        return \context_course::instance($courseid, IGNORE_MISSING) ?: \context_system::instance();
+    }
+
+    /**
+     * Full names of everyone who created or last changed these records,
+     * loaded in one query. userid => name.
+     *
+     * @param \stdClass[] $records Parts or rules, with createdby / usermodified
+     */
+    public static function get_audit_names(array $records): array {
+        global $DB;
+        $ids = [];
+        foreach ($records as $r) {
+            foreach (['createdby', 'usermodified'] as $col) {
+                if (!empty($r->$col)) {
+                    $ids[(int)$r->$col] = true;
+                }
+            }
+        }
+        if (empty($ids)) {
+            return [];
+        }
+        $fields = 'id, ' . implode(', ', \core_user\fields::get_name_fields());
+        $names = [];
+        foreach ($DB->get_records_list('user', 'id', array_keys($ids), '', $fields) as $u) {
+            $names[(int)$u->id] = fullname($u);
+        }
+        return $names;
+    }
+
+    /**
+     * The "Created / edited" cell for the Parts, Rules and cross-course
+     * rules tables. Items made before this was recorded show the date only.
+     *
+     * @param array $names From get_audit_names()
+     */
+    public static function format_audit_cell(\stdClass $record, array $names): string {
+        $fmt = get_string('strftimedatetimeshort', 'langconfig');
+        $who = function(int $userid) use ($names): ?string {
+            return $userid && isset($names[$userid]) ? $names[$userid] : null;
+        };
+
+        $created = (int)($record->timecreated ?? 0);
+        $by      = $who((int)($record->createdby ?? 0));
+        $line1   = $by !== null
+            ? get_string('audit_created', 'local_asyncwatch', (object)['name' => $by, 'date' => userdate($created, $fmt)])
+            : get_string('audit_created_unknown', 'local_asyncwatch', userdate($created, $fmt));
+        $html = \html_writer::div(s($line1));
+
+        $modified = (int)($record->timemodified ?? 0);
+        if ($modified > $created) {
+            $editor = $who((int)($record->usermodified ?? 0));
+            $line2  = $editor !== null
+                ? get_string('audit_edited', 'local_asyncwatch', (object)['name' => $editor, 'date' => userdate($modified, $fmt)])
+                : get_string('audit_edited_unknown', 'local_asyncwatch', userdate($modified, $fmt));
+            $html .= \html_writer::div(s($line2), 'text-muted');
+        }
+        return \html_writer::div($html, 'small');
+    }
+
     /**
      * Save (insert or update) a part.
      *
@@ -97,15 +231,24 @@ class helper {
      */
     public static function save_part(\stdClass $data): int {
         global $DB;
-        $now = time();
-        if (!empty($data->id)) {
+        $now   = time();
+        $isnew = empty($data->id);
+        self::stamp($data, $isnew);
+        if (!$isnew) {
             $data->timemodified = $now;
             $DB->update_record('asyncwatch_parts', $data);
-            return (int)$data->id;
+            $id = (int)$data->id;
+        } else {
+            $data->timecreated  = $now;
+            $data->timemodified = $now;
+            $id = (int)$DB->insert_record('asyncwatch_parts', $data);
         }
-        $data->timecreated  = $now;
-        $data->timemodified = $now;
-        return (int)$DB->insert_record('asyncwatch_parts', $data);
+        $part = $DB->get_record('asyncwatch_parts', ['id' => $id], 'id, courseid, name');
+        if ($part) {
+            self::log_change($isnew ? 'created' : 'updated', 'part', $id,
+                $part->name, self::course_or_system_context((int)$part->courseid));
+        }
+        return $id;
     }
 
     /**
@@ -113,8 +256,13 @@ class helper {
      */
     public static function delete_part(int $partid): void {
         global $DB;
+        $part = $DB->get_record('asyncwatch_parts', ['id' => $partid], 'id, courseid, name');
         $DB->delete_records('asyncwatch_part_activities', ['partid' => $partid]);
         $DB->delete_records('asyncwatch_parts', ['id' => $partid]);
+        if ($part) {
+            self::log_change('deleted', 'part', $partid, $part->name,
+                self::course_or_system_context((int)$part->courseid));
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -165,15 +313,24 @@ class helper {
      */
     public static function save_rule(\stdClass $data): int {
         global $DB;
-        $now = time();
-        if (!empty($data->id)) {
+        $now   = time();
+        $isnew = empty($data->id);
+        self::stamp($data, $isnew);
+        if (!$isnew) {
             $data->timemodified = $now;
             $DB->update_record('asyncwatch_rules', $data);
-            return (int)$data->id;
+            $id = (int)$data->id;
+        } else {
+            $data->timecreated  = $now;
+            $data->timemodified = $now;
+            $id = (int)$DB->insert_record('asyncwatch_rules', $data);
         }
-        $data->timecreated  = $now;
-        $data->timemodified = $now;
-        return (int)$DB->insert_record('asyncwatch_rules', $data);
+        $rule = $DB->get_record('asyncwatch_rules', ['id' => $id], 'id, courseid, name');
+        if ($rule) {
+            self::log_change($isnew ? 'created' : 'updated', 'rule', $id,
+                $rule->name, self::course_or_system_context((int)$rule->courseid));
+        }
+        return $id;
     }
 
     /**
@@ -181,6 +338,13 @@ class helper {
      */
     public static function delete_rule(int $ruleid): void {
         global $DB;
+        $rule = $DB->get_record('asyncwatch_rules', ['id' => $ruleid], 'id, courseid, name');
+        if ($rule) {
+            // Logged first, while the rule still exists to name. Its
+            // overrides go with it and aren't logged one by one.
+            self::log_change('deleted', 'rule', $ruleid, $rule->name,
+                self::course_or_system_context((int)$rule->courseid));
+        }
         $DB->delete_records('asyncwatch_notifications',         ['ruleid' => $ruleid]);
         $DB->delete_records('asyncwatch_rule_restrict_groups',  ['ruleid' => $ruleid]);
         $DB->delete_records('asyncwatch_rule_restrict_cohorts', ['ruleid' => $ruleid]);
@@ -254,6 +418,76 @@ class helper {
             }
         }
         return true;
+    }
+
+    /**
+     * When a learner completed a part: the latest completion time among
+     * its tracked activities, i.e. when they finished the last one. Only
+     * meaningful for a part that is done (see part_is_done()).
+     *
+     * Taken from Moodle's course_modules_completion.timemodified, which
+     * records the last change to an activity's completion: a regrade, a
+     * teacher override or a reset moves it. Null when the part has no
+     * tracked activities left, so there is no completion to date.
+     *
+     * @param int[] $cmids The part's activities
+     * @param array $trackable cmid => true, from get_trackable_cmids()
+     * @param array $user_times cmid => timestamp for activities this learner has done
+     */
+    public static function part_completed_time(array $cmids, array $trackable, array $user_times): ?int {
+        $latest = null;
+        foreach ($cmids as $cmid) {
+            if (!empty($trackable[$cmid]) && isset($user_times[$cmid])) {
+                $latest = max($latest ?? 0, (int)$user_times[$cmid]);
+            }
+        }
+        return $latest;
+    }
+
+    /**
+     * When a learner met a rule: the moment their completed parts first
+     * reached $required, i.e. the completion time of the $required-th
+     * part they finished. For tiebreaking learners who met the same rule.
+     *
+     * @param array $parts_done partid => bool
+     * @param array $part_times partid => ?int, from part_completed_time()
+     * @return array ['met' => bool, 'time' => ?int] — time is null when the
+     *               rule isn't met, or when it was met by a part with no
+     *               date (one left with no tracked activities)
+     */
+    public static function rule_met_time(array $parts_done, array $part_times, int $required): array {
+        $times = [];
+        foreach ($parts_done as $partid => $isdone) {
+            if ($isdone) {
+                // A part with no date counts from the start, so it sorts first.
+                $times[] = $part_times[$partid] ?? -1;
+            }
+        }
+        if ($required < 1 || count($times) < $required) {
+            return ['met' => false, 'time' => null];
+        }
+        sort($times);
+        $t = $times[$required - 1];
+        return ['met' => true, 'time' => $t > 0 ? $t : null];
+    }
+
+    /**
+     * A completion time for the reports and CSVs, sortable as text.
+     */
+    public static function format_completed_time(?int $time): string {
+        return $time ? userdate($time, '%Y-%m-%d %H:%M') : '';
+    }
+
+    /**
+     * The "Rule met on" cell: the date, "Unknown" when met by a part with
+     * no date, or blank when not met.
+     */
+    public static function format_met_cell(array $met): string {
+        if (!$met['met']) {
+            return '';
+        }
+        return $met['time'] ? self::format_completed_time($met['time'])
+            : get_string('rule_met_unknown', 'local_asyncwatch');
     }
 
     /**
@@ -389,9 +623,10 @@ class helper {
         // Initialise result for all users.
         $results = [];
         foreach ($userids as $uid) {
-            $results[$uid] = ['completed' => 0, 'total' => $total, 'parts' => []];
+            $results[$uid] = ['completed' => 0, 'total' => $total, 'parts' => [], 'part_times' => []];
             foreach ($parts as $part) {
-                $results[$uid]['parts'][$part->id] = false;
+                $results[$uid]['parts'][$part->id]      = false;
+                $results[$uid]['part_times'][$part->id] = null;
             }
         }
 
@@ -413,18 +648,20 @@ class helper {
         list($in_sql2, $params2) = $DB->get_in_or_equal($userids);
         $params2[] = $courseid;
         $comp_rows = $DB->get_records_sql(
-            "SELECT cmc.id, cmc.userid, cmc.coursemoduleid, cmc.completionstate
+            "SELECT cmc.id, cmc.userid, cmc.coursemoduleid, cmc.completionstate, cmc.timemodified
                FROM {course_modules_completion} cmc
                JOIN {course_modules} cm ON cm.id = cmc.coursemoduleid
               WHERE cmc.userid $in_sql2 AND cm.course = ?",
             $params2
         );
 
-        // Build completion map: [userid][cmid] => true
-        $done = [];
+        // Build completion maps: [userid][cmid] => true, and when.
+        $done       = [];
+        $done_times = [];
         foreach ($comp_rows as $row) {
             if (self::is_completion_done((int)$row->completionstate)) {
-                $done[(int)$row->userid][(int)$row->coursemoduleid] = true;
+                $done[(int)$row->userid][(int)$row->coursemoduleid]       = true;
+                $done_times[(int)$row->userid][(int)$row->coursemoduleid] = (int)$row->timemodified;
             }
         }
 
@@ -437,7 +674,11 @@ class helper {
                 $cmids    = $part_cmids[$part->id] ?? [];
                 $all_done = self::part_is_done($cmids, $trackable, $user_done);
                 $results[$uid]['parts'][$part->id] = $all_done;
-                if ($all_done) $results[$uid]['completed']++;
+                if ($all_done) {
+                    $results[$uid]['completed']++;
+                    $results[$uid]['part_times'][$part->id] =
+                        self::part_completed_time($cmids, $trackable, $done_times[$uid] ?? []);
+                }
             }
         }
 
@@ -959,7 +1200,11 @@ class helper {
                 } elseif ($dupe_action === 'overwrite') {
                     // Replace activities on existing part.
                     self::set_part_activities((int)$existing->id, $candidate['cmids']);
-                    $DB->set_field('asyncwatch_parts', 'is_auto', 1, ['id' => $existing->id]);
+                    $update = (object)['id' => $existing->id, 'is_auto' => 1, 'timemodified' => time()];
+                    self::stamp($update, false);
+                    $DB->update_record('asyncwatch_parts', $update);
+                    self::log_change('updated', 'part', (int)$existing->id, $existing->name,
+                        self::course_or_system_context($courseid));
                     $stats['overwritten']++;
                     continue;
                 } elseif ($dupe_action === 'rename') {
@@ -981,8 +1226,10 @@ class helper {
                 'timecreated'  => time(),
                 'timemodified' => time(),
             ];
+            self::stamp($record, true);
             $partid = (int)$DB->insert_record('asyncwatch_parts', $record);
             self::set_part_activities($partid, $candidate['cmids']);
+            self::log_change('created', 'part', $partid, $name, self::course_or_system_context($courseid));
             $stats['created']++;
         }
 
@@ -1006,15 +1253,19 @@ class helper {
      */
     public static function save_rule_override(\stdClass $data): int {
         global $DB;
-        $now = time();
-        if (!empty($data->id)) {
+        $now   = time();
+        $isnew = empty($data->id);
+        if (!$isnew) {
             $data->timemodified = $now;
             $DB->update_record('asyncwatch_rule_overrides', $data);
-            return (int)$data->id;
+            $id = (int)$data->id;
+        } else {
+            $data->timecreated  = $now;
+            $data->timemodified = $now;
+            $id = (int)$DB->insert_record('asyncwatch_rule_overrides', $data);
         }
-        $data->timecreated  = $now;
-        $data->timemodified = $now;
-        return (int)$DB->insert_record('asyncwatch_rule_overrides', $data);
+        self::log_override_change($isnew ? 'created' : 'updated', 'rule_override', $id);
+        return $id;
     }
 
     /**
@@ -1022,6 +1273,8 @@ class helper {
      */
     public static function delete_rule_override(int $overrideid): void {
         global $DB;
+        // Logged first, while the override still exists to describe.
+        self::log_override_change('deleted', 'rule_override', $overrideid);
         $DB->delete_records('asyncwatch_rule_overrides', ['id' => $overrideid]);
     }
 
@@ -1044,19 +1297,25 @@ class helper {
 
     public static function save_rule_cohort_override(\stdClass $data): int {
         global $DB;
-        $now = time();
-        if (!empty($data->id)) {
+        $now   = time();
+        $isnew = empty($data->id);
+        if (!$isnew) {
             $data->timemodified = $now;
             $DB->update_record('asyncwatch_rule_cohort_overrides', $data);
-            return (int)$data->id;
+            $id = (int)$data->id;
+        } else {
+            $data->timecreated  = $now;
+            $data->timemodified = $now;
+            $id = (int)$DB->insert_record('asyncwatch_rule_cohort_overrides', $data);
         }
-        $data->timecreated  = $now;
-        $data->timemodified = $now;
-        return (int)$DB->insert_record('asyncwatch_rule_cohort_overrides', $data);
+        self::log_override_change($isnew ? 'created' : 'updated', 'rule_cohort_override', $id);
+        return $id;
     }
 
     public static function delete_rule_cohort_override(int $overrideid): void {
         global $DB;
+        // Logged first, while the override still exists to describe.
+        self::log_override_change('deleted', 'rule_cohort_override', $overrideid);
         $DB->delete_records('asyncwatch_rule_cohort_overrides', ['id' => $overrideid]);
     }
 
@@ -1975,10 +2234,16 @@ class helper {
         $header = array_merge($header, [
             get_string('parts_complete', 'local_asyncwatch'),
             get_string('status',         'local_asyncwatch'),
+            get_string('rule_met_on',    'local_asyncwatch'),
             get_string('last_activity',  'local_asyncwatch'),
         ]);
         foreach ($parts as $part) {
             $header[] = format_string($part->name);
+        }
+        // Completion dates after the 1/0 columns, so existing spreadsheets
+        // that read those columns by position keep working.
+        foreach ($parts as $part) {
+            $header[] = get_string('part_completed_on', 'local_asyncwatch', format_string($part->name));
         }
         return $header;
     }
@@ -2004,7 +2269,8 @@ class helper {
 
     /**
      * CSV data row for a single progress-report row object.
-     * $row must have: rule, user, done, total, status, parts, lastaccess.
+     * $row must have: rule, user, done, total, status, parts, lastaccess;
+     * part_times is optional (partid => ?int) and fills the date columns.
      *
      * @param bool $include_email Whether to include the learner's email
      *             address. Defaults true so the automated staff digest
@@ -2023,13 +2289,19 @@ class helper {
         if ($include_email) {
             $line[] = $row->user->email;
         }
+        $met  = self::rule_met_time($row->parts ?? [], $row->part_times ?? [], (int)$row->rule->parts_required);
         $line = array_merge($line, [
             $row->done . ' of ' . $row->total,
             get_string('status_' . $row->status, 'local_asyncwatch'),
+            self::format_met_cell($met),
             $row->lastaccess ? userdate($row->lastaccess) : '—',
         ]);
         foreach ($parts as $part) {
             $line[] = ($row->parts[$part->id] ?? false) ? '1' : '0';
+        }
+        foreach ($parts as $part) {
+            $line[] = ($row->parts[$part->id] ?? false)
+                ? self::format_completed_time($row->part_times[$part->id] ?? null) : '';
         }
         return self::csv_safe_row($line);
     }
@@ -2108,15 +2380,24 @@ class helper {
      */
     public static function save_global_rule(\stdClass $data): int {
         global $DB;
-        $now = time();
-        if (!empty($data->id)) {
+        $now   = time();
+        $isnew = empty($data->id);
+        self::stamp($data, $isnew);
+        if (!$isnew) {
             $data->timemodified = $now;
             $DB->update_record('asyncwatch_global_rules', $data);
-            return (int)$data->id;
+            $id = (int)$data->id;
+        } else {
+            $data->timecreated  = $now;
+            $data->timemodified = $now;
+            $id = (int)$DB->insert_record('asyncwatch_global_rules', $data);
         }
-        $data->timecreated  = $now;
-        $data->timemodified = $now;
-        return (int)$DB->insert_record('asyncwatch_global_rules', $data);
+        $name = $DB->get_field('asyncwatch_global_rules', 'name', ['id' => $id]);
+        if ($name !== false) {
+            self::log_change($isnew ? 'created' : 'updated', 'global_rule', $id, $name,
+                \context_system::instance());
+        }
+        return $id;
     }
 
     /**
@@ -2124,6 +2405,10 @@ class helper {
      */
     public static function delete_global_rule(int $ruleid): void {
         global $DB;
+        $name = $DB->get_field('asyncwatch_global_rules', 'name', ['id' => $ruleid]);
+        if ($name !== false) {
+            self::log_change('deleted', 'global_rule', $ruleid, $name, \context_system::instance());
+        }
         $DB->delete_records('asyncwatch_global_notifications',       ['ruleid' => $ruleid]);
         $DB->delete_records('asyncwatch_global_rule_overrides',      ['ruleid' => $ruleid]);
         $DB->delete_records('asyncwatch_global_rule_cohorts',        ['ruleid' => $ruleid]);
@@ -2304,7 +2589,7 @@ class helper {
 
         $results = [];
         foreach ($userids as $uid) {
-            $results[$uid] = ['completed' => 0, 'total' => $total, 'parts' => []];
+            $results[$uid] = ['completed' => 0, 'total' => $total, 'parts' => [], 'part_times' => []];
         }
         if (empty($userids) || empty($courseids)) return $results;
 
@@ -2315,6 +2600,7 @@ class helper {
                 // Merge this course's parts map into the combined one —
                 // partids are unique across the whole plugin, so no clashes.
                 $results[$uid]['parts'] = $results[$uid]['parts'] + $p['parts'];
+                $results[$uid]['part_times'] = $results[$uid]['part_times'] + ($p['part_times'] ?? []);
             }
         }
         return $results;
@@ -2353,15 +2639,19 @@ class helper {
      */
     public static function save_global_rule_override(\stdClass $data): int {
         global $DB;
-        $now = time();
-        if (!empty($data->id)) {
+        $now   = time();
+        $isnew = empty($data->id);
+        if (!$isnew) {
             $data->timemodified = $now;
             $DB->update_record('asyncwatch_global_rule_overrides', $data);
-            return (int)$data->id;
+            $id = (int)$data->id;
+        } else {
+            $data->timecreated  = $now;
+            $data->timemodified = $now;
+            $id = (int)$DB->insert_record('asyncwatch_global_rule_overrides', $data);
         }
-        $data->timecreated  = $now;
-        $data->timemodified = $now;
-        return (int)$DB->insert_record('asyncwatch_global_rule_overrides', $data);
+        self::log_override_change($isnew ? 'created' : 'updated', 'global_rule_override', $id);
+        return $id;
     }
 
     /**
@@ -2369,6 +2659,7 @@ class helper {
      */
     public static function delete_global_rule_override(int $overrideid): void {
         global $DB;
+        self::log_override_change('deleted', 'global_rule_override', $overrideid);
         $DB->delete_records('asyncwatch_global_rule_overrides', ['id' => $overrideid]);
     }
 
@@ -2421,6 +2712,7 @@ class helper {
             get_string('globalrule_col_courses', 'local_asyncwatch'),
             get_string('parts_complete',         'local_asyncwatch'),
             get_string('status',                 'local_asyncwatch'),
+            get_string('rule_met_on',            'local_asyncwatch'),
             get_string('last_activity',          'local_asyncwatch'),
         ]);
     }
@@ -2443,6 +2735,8 @@ class helper {
             implode(', ', $row->coursenames),
             $row->done . ' of ' . $row->total,
             get_string('status_' . $row->status, 'local_asyncwatch'),
+            self::format_met_cell(self::rule_met_time($row->parts ?? [], $row->part_times ?? [],
+                (int)$row->rule->parts_required)),
             $row->lastaccess ? userdate($row->lastaccess) : '—',
         ]));
     }

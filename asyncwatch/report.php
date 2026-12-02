@@ -169,6 +169,8 @@ foreach ($all_rules as $rule) {
             'total'         => $prog['total'],
             'status'        => $status,
             'parts'         => $prog['parts'],
+            'part_times'    => $prog['part_times'] ?? [],
+            'met'           => helper::rule_met_time($prog['parts'], $prog['part_times'] ?? [], (int)$rule->parts_required),
             'lastaccess'    => $user->lastaccess,
             'eff_deadline'  => $eff['deadline'],
             'has_override'  => $eff['override'] !== null,
@@ -555,6 +557,7 @@ if (empty($rows)) {
         'parts_required',
         'part_progress',
         'status',
+        'met_on',
         'lastaccess',
         'override_deadline',
         'override_warn',
@@ -567,6 +570,7 @@ if (empty($rows)) {
         get_string('parts_required',   'local_asyncwatch'),
         get_string('part_progress',    'local_asyncwatch'),  // merged: shows fraction + bar
         get_string('status',           'local_asyncwatch'),
+        get_string('rule_met_on',      'local_asyncwatch'),
         get_string('last_activity',    'local_asyncwatch'),
         get_string('override_deadline','local_asyncwatch'),
         get_string('override_warn',    'local_asyncwatch'),
@@ -600,6 +604,8 @@ if (empty($rows)) {
         'learner'    => fn($r) => strtolower(fullname($r->user)),
         'parts_done' => fn($r) => $r->done,
         'status'     => fn($r) => $r->status,
+        // Unmet rules sort after every met one; "met, date unknown" first.
+        'met_on'     => fn($r) => $r->met['met'] ? (int)($r->met['time'] ?? 0) : PHP_INT_MAX,
         'lastaccess' => fn($r) => $r->lastaccess,
     ];
 
@@ -689,7 +695,9 @@ if (empty($rows)) {
         foreach ($parts as $part) {
             $done_part       = $row->parts[$part->id] ?? false;
             $pname           = format_string($part->name);
-            $tooltip_lines[] = ($done_part ? '✓' : '✗') . ' ' . $pname;
+            $ptime           = $done_part ? ($row->part_times[$part->id] ?? null) : null;
+            $tooltip_lines[] = ($done_part ? '✓' : '✗') . ' ' . $pname
+                . ($ptime ? ' (' . userdate($ptime, $datefmt) . ')' : '');
             if ($done_part) $done_count++;
             $seg_color = $done_part ? '#28a745' : '#dee2e6';
             $seg_w     = round(100 / max(1, $total_parts_count), 4);
@@ -722,6 +730,10 @@ if (empty($rows)) {
             $row->rule->parts_required . ' / ' . $row->total,
             $progress_bar,
             $badge,
+            $row->met['met']
+                ? ($row->met['time'] ? userdate($row->met['time'], $datefmt)
+                    : html_writer::tag('em', get_string('rule_met_unknown', 'local_asyncwatch'), ['class' => 'text-muted']))
+                : html_writer::tag('em', '—', ['class' => 'text-muted']),
             $row->lastaccess ? userdate($row->lastaccess, $datefmt)
                              : html_writer::tag('em', get_string('never', 'moodle')),
             $override_cell,
