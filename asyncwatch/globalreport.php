@@ -36,6 +36,8 @@ $all_rules = helper::get_global_rules();
 $all_rows        = [];
 $all_users_index = []; // [userid => user] — for the "filter by learner" dropdown
 $report_courseids = []; // every course any rule uses — for the ignored-activities warning
+$rule_part_labels = []; // ruleid => [partid => "Course: Part"] — progress bar hover list
+$all_part_labels  = []; // partid => "Course: Part" across every rule — CSV columns
 
 foreach ($all_rules as $rule) {
     $ruleid    = (int)$rule->id;
@@ -60,6 +62,12 @@ foreach ($all_rules as $rule) {
 
     $userids  = array_keys($users);
     $progress = helper::bulk_get_global_rule_progress($ruleid, $userids);
+
+    $rule_part_labels[$ruleid] = [];
+    foreach (helper::get_global_rule_parts($ruleid) as $gpart) {
+        $rule_part_labels[$ruleid][$gpart->id] = $gpart->label;
+        $all_part_labels[$gpart->id]           = $gpart->label;
+    }
 
     // Bulk-load cohort overrides + membership for this rule (avoids one
     // query per user).
@@ -133,7 +141,12 @@ $can_view_email = has_capability('moodle/site:viewuseridentity', \context_system
 if ($download === 'csv') {
     header('Content-Type: text/csv');
     header('Content-Disposition: attachment; filename="asyncwatch_globalreport_' . date('Ymd') . '.csv"');
-    echo helper::global_rows_to_csv($rows, $can_view_email);
+    // Only the parts of rules that appear in the filtered rows.
+    $csv_part_labels = [];
+    foreach ($rows as $r) {
+        $csv_part_labels += $rule_part_labels[(int)$r->rule->id] ?? [];
+    }
+    echo helper::global_rows_to_csv($rows, $can_view_email, $csv_part_labels);
     exit;
 }
 
@@ -419,7 +432,7 @@ if (empty($rows)) {
             $rule_cell,
             html_writer::link(new moodle_url('/user/profile.php', ['id' => $row->user->id]), s(fullname($row->user))),
             implode(', ', $row->coursenames),
-            $row->done . ' / ' . $row->total,
+            helper::render_parts_bar($rule_part_labels[(int)$row->rule->id] ?? [], $row->parts ?? [], $row->part_times ?? []),
             $badge,
             $row->met['met']
                 ? ($row->met['time'] ? userdate($row->met['time'], $datefmt)
@@ -430,6 +443,7 @@ if (empty($rows)) {
     }
 
     $table->finish_output();
+    echo helper::parts_popup_assets();
 }
 
 echo $OUTPUT->footer();

@@ -706,7 +706,11 @@ class check_progress extends scheduled_task {
         $body    = self::render_template($body_tpl, $vars, true);
         if (!$subject || !$body) return;
 
-        $csv_path   = helper::write_global_csv_tempfile($rows, 'asyncwatch_global_' . $type . '_rule' . $rule->id);
+        $partlabels = [];
+        foreach (helper::get_global_rule_parts((int)$rule->id) as $gpart) {
+            $partlabels[$gpart->id] = $gpart->label;
+        }
+        $csv_path   = helper::write_global_csv_tempfile($rows, 'asyncwatch_global_' . $type . '_rule' . $rule->id, $partlabels);
         $attachname = 'asyncwatch_global_' . $type . '_report_rule' . $rule->id . '_' . date('Ymd', $now) . '.csv';
 
         $sent = false;

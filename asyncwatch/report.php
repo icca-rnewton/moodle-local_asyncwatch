@@ -646,6 +646,12 @@ if (empty($rows)) {
 
     $datefmt = get_string('aw_datetimefmt', 'local_asyncwatch');
 
+    // Plain-text part names for the progress bar's hover list.
+    $part_labels = [];
+    foreach ($parts as $part) {
+        $part_labels[$part->id] = format_string($part->name, true, ['escape' => false]);
+    }
+
     foreach ($rows_page as $row) {
         $sc    = $status_cfg[$row->status];
         $badge = html_writer::tag('span',
@@ -687,37 +693,9 @@ if (empty($rows)) {
             $override_warn_cell = html_writer::tag('em', '—', ['class' => 'text-muted']);
         }
 
-        // Merged progress bar — positional green segments with fraction overlaid.
-        $tooltip_lines     = [];
-        $total_parts_count = count($parts);
-        $done_count        = 0;
-        $bar_segments      = '';
-        foreach ($parts as $part) {
-            $done_part       = $row->parts[$part->id] ?? false;
-            $pname           = format_string($part->name);
-            $ptime           = $done_part ? ($row->part_times[$part->id] ?? null) : null;
-            $tooltip_lines[] = ($done_part ? '✓' : '✗') . ' ' . $pname
-                . ($ptime ? ' (' . userdate($ptime, $datefmt) . ')' : '');
-            if ($done_part) $done_count++;
-            $seg_color = $done_part ? '#28a745' : '#dee2e6';
-            $seg_w     = round(100 / max(1, $total_parts_count), 4);
-            $bar_segments .= '<span style="display:inline-block;width:' . $seg_w . '%;height:100%;background:' . $seg_color . ';border-right:1px solid #fff;"></span>';
-        }
-        $label   = $done_count . ' / ' . $total_parts_count;
-        // Store tooltip data in a data attribute — rendered via JS popover.
-        $parts_data = [];
-        foreach ($tooltip_lines as $tl) {
-            $parts_data[] = htmlspecialchars($tl, ENT_QUOTES);
-        }
-        $data_parts = implode('|', $parts_data);
-        $progress_bar = '<div class="aw-progress-bar"'
-            . ' data-parts="' . $data_parts . '"'
-            . ' data-done="' . $done_count . '"'
-            . ' style="position:relative;width:140px;height:22px;border-radius:4px;overflow:hidden;border:1px solid #ced4da;cursor:pointer;display:flex;">'
-            . $bar_segments
-            . '<span style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:0.78em;font-weight:600;color:#333;line-height:1;text-shadow:0 0 3px #fff,0 0 3px #fff;">'
-            . s($label) . '</span>'
-            . '</div>';
+        // Segmented bar with a hover list of parts and completion dates —
+        // shared with the cross-course report.
+        $progress_bar = helper::render_parts_bar($part_labels, $row->parts, $row->part_times ?? []);
 
         $row_data = [
             $rule_cell,
@@ -751,82 +729,7 @@ if (empty($rows)) {
     $table->finish_output();
 }
 
-// Custom progress bar hover popup — fully controlled, no Bootstrap tooltip issues.
-echo '<style>
-#aw-popup {
-    position: fixed;
-    z-index: 9999;
-    background: #333;
-    color: #fff;
-    border-radius: 6px;
-    padding: 8px 10px;
-    font-size: 0.8em;
-    max-width: 1000px;
-    pointer-events: none;
-    display: none;
-    flex-wrap: wrap;
-    gap: 4px;
-    box-shadow: 0 2px 8px rgba(0,0,0,0.3);
-}
-#aw-popup .aw-chip {
-    display: inline-block;
-    padding: 2px 6px;
-    border-radius: 3px;
-    white-space: nowrap;
-    font-size: 0.9em;
-}
-#aw-popup .aw-chip.done   { background: #28a745; }
-#aw-popup .aw-chip.notdone { background: #6c757d; }
-</style>
-<div id="aw-popup"></div>
-<script>
-(function() {
-    var popup = document.getElementById("aw-popup");
-    if (!popup) return;
-
-    document.addEventListener("mouseover", function(e) {
-        var bar = e.target.closest(".aw-progress-bar");
-        if (!bar) return;
-        var parts = bar.dataset.parts ? bar.dataset.parts.split("|") : [];
-        if (!parts.length) return;
-
-        popup.innerHTML = "";
-        parts.forEach(function(p) {
-            var done = p.indexOf("\u2713") === 0;
-            var chip = document.createElement("span");
-            chip.className = "aw-chip " + (done ? "done" : "notdone");
-            chip.textContent = p;
-            popup.appendChild(chip);
-        });
-        popup.style.display = "flex";
-        positionPopup(e);
-    });
-
-    document.addEventListener("mousemove", function(e) {
-        if (popup.style.display === "flex") positionPopup(e);
-    });
-
-    document.addEventListener("mouseout", function(e) {
-        if (!e.target.closest(".aw-progress-bar")) {
-            popup.style.display = "none";
-        }
-    });
-
-    function positionPopup(e) {
-        var pw = popup.offsetWidth  || 400;
-        var ph = popup.offsetHeight || 40;
-        // Centre horizontally on cursor, above it.
-        var x = e.clientX - (pw / 2);
-        var y = e.clientY - ph - 14;
-        // Keep within viewport edges.
-        if (x < 10) x = 10;
-        if (x + pw > window.innerWidth - 10) x = window.innerWidth - pw - 10;
-        // If not enough room above, show below cursor.
-        if (y < 10) y = e.clientY + 14;
-        popup.style.left = x + "px";
-        popup.style.top  = y + "px";
-    }
-})();
-</script>';
+// Progress bar hover popup (shared with the cross-course report).
+echo helper::parts_popup_assets();
 
 echo $OUTPUT->footer();

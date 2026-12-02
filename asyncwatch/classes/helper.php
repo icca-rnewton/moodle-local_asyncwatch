@@ -491,6 +491,146 @@ class helper {
     }
 
     /**
+     * Per-part "completed on" cells for a cross-course CSV row: the date,
+     * "Done (date unknown)", or blank when not done or not in this rule.
+     *
+     * @param int[] $partids Column order
+     */
+    private static function part_date_cells(\stdClass $row, array $partids): array {
+        $cells = [];
+        foreach ($partids as $partid) {
+            if (empty($row->parts[$partid])) {
+                $cells[] = '';
+                continue;
+            }
+            $time = $row->part_times[$partid] ?? null;
+            $cells[] = $time ? self::format_completed_time($time)
+                : get_string('part_done_no_date', 'local_asyncwatch');
+        }
+        return $cells;
+    }
+
+    /**
+     * The segmented progress bar with a hover list of parts and the date
+     * each was completed. Shared by the course and cross-course reports;
+     * needs parts_popup_assets() once on the page.
+     *
+     * @param array $partlabels partid => plain-text label, in display order
+     * @param array $partsdone partid => bool
+     * @param array $parttimes partid => ?int
+     */
+    public static function render_parts_bar(array $partlabels, array $partsdone, array $parttimes): string {
+        $datefmt  = get_string('aw_datetimefmt', 'local_asyncwatch');
+        $total    = count($partlabels);
+        $done     = 0;
+        $lines    = [];
+        $segments = '';
+        $seg_w    = round(100 / max(1, $total), 4);
+        foreach ($partlabels as $partid => $label) {
+            $isdone = !empty($partsdone[$partid]);
+            $time   = $isdone ? ($parttimes[$partid] ?? null) : null;
+            $lines[] = ($isdone ? '✓' : '✗') . ' ' . $label . ($time ? ' (' . userdate($time, $datefmt) . ')' : '');
+            if ($isdone) {
+                $done++;
+            }
+            $segments .= '<span style="display:inline-block;width:' . $seg_w . '%;height:100%;background:'
+                . ($isdone ? '#28a745' : '#dee2e6') . ';border-right:1px solid #fff;"></span>';
+        }
+        // Each line escaped once here; the popup script sets textContent.
+        return '<div class="aw-progress-bar"'
+            . ' data-parts="' . s(implode('|', $lines)) . '"'
+            . ' data-done="' . $done . '"'
+            . ' style="position:relative;width:140px;height:22px;border-radius:4px;overflow:hidden;border:1px solid #ced4da;cursor:pointer;display:flex;">'
+            . $segments
+            . '<span style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:0.78em;font-weight:600;color:#333;line-height:1;text-shadow:0 0 3px #fff,0 0 3px #fff;">'
+            . s($done . ' / ' . $total) . '</span>'
+            . '</div>';
+    }
+
+    /**
+     * Styles, container and script for the progress bars' hover popup.
+     * Echo once per page that uses render_parts_bar().
+     */
+    public static function parts_popup_assets(): string {
+        return '<style>
+#aw-popup {
+    position: fixed;
+    z-index: 9999;
+    background: #333;
+    color: #fff;
+    border-radius: 6px;
+    padding: 8px 10px;
+    font-size: 0.8em;
+    max-width: 1000px;
+    pointer-events: none;
+    display: none;
+    flex-wrap: wrap;
+    gap: 4px;
+    box-shadow: 0 2px 8px rgba(0,0,0,0.3);
+}
+#aw-popup .aw-chip {
+    display: inline-block;
+    padding: 2px 6px;
+    border-radius: 3px;
+    white-space: nowrap;
+    font-size: 0.9em;
+}
+#aw-popup .aw-chip.done   { background: #28a745; }
+#aw-popup .aw-chip.notdone { background: #6c757d; }
+</style>
+<div id="aw-popup"></div>
+<script>
+(function() {
+    var popup = document.getElementById("aw-popup");
+    if (!popup) return;
+
+    document.addEventListener("mouseover", function(e) {
+        var bar = e.target.closest(".aw-progress-bar");
+        if (!bar) return;
+        var parts = bar.dataset.parts ? bar.dataset.parts.split("|") : [];
+        if (!parts.length) return;
+
+        popup.innerHTML = "";
+        parts.forEach(function(p) {
+            var done = p.indexOf("\u2713") === 0;
+            var chip = document.createElement("span");
+            chip.className = "aw-chip " + (done ? "done" : "notdone");
+            chip.textContent = p;
+            popup.appendChild(chip);
+        });
+        popup.style.display = "flex";
+        positionPopup(e);
+    });
+
+    document.addEventListener("mousemove", function(e) {
+        if (popup.style.display === "flex") positionPopup(e);
+    });
+
+    document.addEventListener("mouseout", function(e) {
+        if (!e.target.closest(".aw-progress-bar")) {
+            popup.style.display = "none";
+        }
+    });
+
+    function positionPopup(e) {
+        var pw = popup.offsetWidth  || 400;
+        var ph = popup.offsetHeight || 40;
+        // Centre horizontally on cursor, above it.
+        var x = e.clientX - (pw / 2);
+        var y = e.clientY - ph - 14;
+        // Keep within viewport edges.
+        if (x < 10) x = 10;
+        if (x + pw > window.innerWidth - 10) x = window.innerWidth - pw - 10;
+        // If not enough room above, show below cursor.
+        if (y < 10) y = e.clientY + 14;
+        popup.style.left = x + "px";
+        popup.style.top  = y + "px";
+    }
+})();
+</script>';
+    }
+
+    /**
      * Every activity in this course's parts that is being ignored because
      * it has been deleted, isn't in this course, or has completion turned
      * off. For the warning on the report pages. Ordered as the parts are.
@@ -2611,15 +2751,23 @@ class helper {
      * course so identically-named parts from different courses stay
      * distinguishable in a combined report/CSV.
      *
-     * @return array  Keyed by partid: stdClass{id, name, courseid, coursename}
+     * @return array  Keyed by partid: stdClass{id, name, courseid, coursename,
+     *                label ("Course: Part", plain text)}
      */
     public static function get_global_rule_parts(int $ruleid): array {
+        global $DB;
         $courseids = self::get_global_rule_courseids($ruleid);
         $parts = [];
         foreach ($courseids as $cid) {
-            $course = get_course($cid);
+            // A deleted course is skipped, not fatal (get_course() threw).
+            $course = $DB->get_record('course', ['id' => $cid], 'id, fullname');
+            if (!$course) {
+                continue;
+            }
             foreach (self::get_parts($cid) as $part) {
                 $part->coursename = $course->fullname;
+                $part->label      = format_string($course->fullname, true, ['escape' => false])
+                    . ': ' . format_string($part->name, true, ['escape' => false]);
                 $parts[$part->id]  = $part;
             }
         }
@@ -2700,7 +2848,7 @@ class helper {
      *
      * @param bool $include_email See csv_header()'s docblock.
      */
-    public static function global_csv_header(bool $include_email = true): array {
+    public static function global_csv_header(bool $include_email = true, array $partlabels = []): array {
         $header = [
             get_string('rulename',              'local_asyncwatch'),
             get_string('learner',                'local_asyncwatch'),
@@ -2714,7 +2862,9 @@ class helper {
             get_string('status',                 'local_asyncwatch'),
             get_string('rule_met_on',            'local_asyncwatch'),
             get_string('last_activity',          'local_asyncwatch'),
-        ]);
+        ], array_map(function($label) {
+            return get_string('part_completed_on', 'local_asyncwatch', $label);
+        }, array_values($partlabels)));
     }
 
     /**
@@ -2723,7 +2873,7 @@ class helper {
      *
      * @param bool $include_email See csv_row()'s docblock.
      */
-    public static function global_csv_row(\stdClass $row, bool $include_email = true): array {
+    public static function global_csv_row(\stdClass $row, bool $include_email = true, array $partlabels = []): array {
         $line = [
             format_string($row->rule->name),
             fullname($row->user),
@@ -2738,17 +2888,17 @@ class helper {
             self::format_met_cell(self::rule_met_time($row->parts ?? [], $row->part_times ?? [],
                 (int)$row->rule->parts_required)),
             $row->lastaccess ? userdate($row->lastaccess) : '—',
-        ]));
+        ], self::part_date_cells($row, array_keys($partlabels))));
     }
 
     /**
      * Render cross-course report rows as CSV text.
      */
-    public static function global_rows_to_csv(array $rows, bool $include_email = true): string {
+    public static function global_rows_to_csv(array $rows, bool $include_email = true, array $partlabels = []): string {
         $stream = fopen('php://temp', 'r+');
-        fputcsv($stream, self::global_csv_header($include_email));
+        fputcsv($stream, self::global_csv_header($include_email, $partlabels));
         foreach ($rows as $row) {
-            fputcsv($stream, self::global_csv_row($row, $include_email));
+            fputcsv($stream, self::global_csv_row($row, $include_email, $partlabels));
         }
         rewind($stream);
         $csv = stream_get_contents($stream);
@@ -2906,11 +3056,15 @@ class helper {
     /**
      * Write cross-course report rows to a temporary CSV file and return its
      * path. Mirrors write_csv_tempfile() but for the simpler global-rule
-     * CSV shape (global_rows_to_csv() — no per-part columns).
+     * CSV shape (global_rows_to_csv()).
+     *
+     * @param array $partlabels partid => "Course: Part", for the per-part
+     *        completion columns; empty for none
      */
-    public static function write_global_csv_tempfile(array $rows, string $filename_hint = 'globalreport'): string {
+    public static function write_global_csv_tempfile(array $rows, string $filename_hint = 'globalreport',
+            array $partlabels = []): string {
         global $CFG;
-        $csv      = self::global_rows_to_csv($rows);
+        $csv      = self::global_rows_to_csv($rows, true, $partlabels);
         $temp_dir = $CFG->dataroot . '/temp/asyncwatch';
         if (!is_dir($temp_dir)) {
             @mkdir($temp_dir, $CFG->directorypermissions ?? 02777, true);

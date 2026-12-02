@@ -384,6 +384,7 @@ $string['parts_required_range']        = 'Choose between 1 and {$a}, the number 
 $string['parts_required_toomany_option'] = '{$a->required} of {$a->total} (more than this course now has)';
 $string['rule_met_on']                 = 'Rule met on';
 $string['rule_met_unknown']            = 'Met (date unknown)';
+$string['part_done_no_date']           = 'Done (date unknown)';
 $string['part_completed_on']           = '{$a}: completed on';
 $string['audit_col']                   = 'Created / edited';
 $string['audit_created']               = 'Created by {$a->name}, {$a->date}';
