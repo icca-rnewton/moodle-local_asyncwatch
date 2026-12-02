@@ -258,10 +258,13 @@ if ($form) {
             $courseids = helper::get_global_rule_courseids((int)$rule->id);
             $course_names = [];
             $total_parts  = 0;
+            $completable_parts = 0;
             foreach ($courseids as $cid) {
                 if (isset($courses_with_parts[$cid])) {
                     $course_names[] = format_string($courses_with_parts[$cid]->coursename);
                     $total_parts   += (int)$courses_with_parts[$cid]->partcount;
+                    $completable_parts += (int)$courses_with_parts[$cid]->partcount
+                        - count(helper::get_empty_parts((int)$cid));
                 }
             }
 
@@ -301,7 +304,7 @@ if ($form) {
                 format_string($rule->name),
                 empty($course_names) ? html_writer::tag('em', get_string('none')) : implode(', ', $course_names),
                 empty($cohort_names) ? html_writer::tag('em', get_string('none')) : implode(', ', $cohort_names),
-                $rule->parts_required . ' / ' . $total_parts,
+                helper::format_parts_required_cell((int)$rule->parts_required, $total_parts, $completable_parts),
                 userdate($rule->deadline, get_string('aw_datetimefmt', 'local_asyncwatch')),
                 helper::format_warn_display($rule, null, true),
                 $rule->enabled ? '✓' : '✗',

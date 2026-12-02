@@ -141,8 +141,19 @@ class helper {
      */
     public static function set_part_activities(int $partid, array $cmids): void {
         global $DB;
+        // Only activities that exist in the part's own course: the ids come
+        // from the browser, and an id from another course (or none at all)
+        // would leave the part with something nobody can complete.
+        $courseid = (int)$DB->get_field('asyncwatch_parts', 'courseid', ['id' => $partid]);
+        $cmids    = array_unique(array_map('intval', $cmids));
+        if ($cmids) {
+            list($insql, $params) = $DB->get_in_or_equal($cmids);
+            $params[] = $courseid;
+            $cmids = array_map('intval', $DB->get_fieldset_select('course_modules', 'id',
+                "id $insql AND course = ?", $params));
+        }
         $DB->delete_records('asyncwatch_part_activities', ['partid' => $partid]);
-        foreach (array_unique($cmids) as $cmid) {
+        foreach ($cmids as $cmid) {
             $row = (object)['partid' => $partid, 'cmid' => (int)$cmid];
             $DB->insert_record('asyncwatch_part_activities', $row);
         }
@@ -190,6 +201,32 @@ class helper {
         $DB->delete_records('asyncwatch_rules',                 ['id'     => $ruleid]);
     }
 
+    /**
+     * Remove everything AsyncWatch holds for one course: its parts and their
+     * activities, its rules (with their overrides, restrictions, recipients
+     * and notification log, via delete_rule()), its Notifications page, and
+     * its place in any cross-course rule. Used when a course is deleted, and
+     * by the upgrade step that clears up courses deleted before that.
+     *
+     * Cross-course rules themselves are kept: they may still span other
+     * courses. One left with no courses shows in the cross-course rules
+     * list with none, for staff to delete or edit.
+     */
+    public static function delete_course_data(int $courseid): void {
+        global $DB;
+        foreach ($DB->get_fieldset_select('asyncwatch_rules', 'id', 'courseid = ?', [$courseid]) as $ruleid) {
+            self::delete_rule((int)$ruleid);
+        }
+        $partids = $DB->get_fieldset_select('asyncwatch_parts', 'id', 'courseid = ?', [$courseid]);
+        if ($partids) {
+            list($insql, $params) = $DB->get_in_or_equal($partids);
+            $DB->delete_records_select('asyncwatch_part_activities', "partid $insql", $params);
+            $DB->delete_records_select('asyncwatch_parts', "id $insql", $params);
+        }
+        $DB->delete_records('asyncwatch_ntpl', ['courseid' => $courseid]);
+        $DB->delete_records('asyncwatch_global_rule_courses', ['courseid' => $courseid]);
+    }
+
     // -------------------------------------------------------------------------
     // PROGRESS CALCULATION
     // -------------------------------------------------------------------------
@@ -227,6 +264,8 @@ class helper {
      * deadline (external review, Nov 2026). Progress calculations ignore
      * those activities instead, and the report highlights them (see
      * get_untracked_part_activities()) so staff can decide what to do.
+     * A part with NO trackable activity left is never done — see
+     * part_is_done() and get_empty_parts().
      */
     public static function get_trackable_cmids(int $courseid): array {
         global $DB;
@@ -239,21 +278,78 @@ class helper {
     }
 
     /**
-     * Whether a part is done for one learner. Deleted / untracked
-     * activities are ignored; a part left with nothing to track counts as
-     * done for everyone, so it can never wrongly hold a learner back.
+     * Whether a part is done for one learner: every activity in it that
+     * can still be completed has been. Deleted / untracked activities are
+     * ignored.
+     *
+     * A part with NO activity left that can be completed (all deleted, all
+     * with completion turned off, or never had any) is never done. 1.17.2
+     * counted such a part as done for everyone, which gave every learner a
+     * free part, could mark them Completed and stop their emails, with no
+     * warning (external review, Dec 2026). It now stays not done and is
+     * flagged to staff on the report and the Parts tab (get_empty_parts()).
      *
      * @param int[] $cmids The part's activities
      * @param array $trackable cmid => true, from get_trackable_cmids()
      * @param array $user_done cmid => true for activities this learner has done
      */
     public static function part_is_done(array $cmids, array $trackable, array $user_done): bool {
+        $has_trackable = false;
         foreach ($cmids as $cmid) {
-            if (!empty($trackable[$cmid]) && empty($user_done[$cmid])) {
+            if (empty($trackable[$cmid])) {
+                continue;
+            }
+            $has_trackable = true;
+            if (empty($user_done[$cmid])) {
                 return false;
             }
         }
-        return true;
+        return $has_trackable;
+    }
+
+    /**
+     * The "parts required" cell for the Rules tables: "5 / 8", plus a
+     * warning when the rule can no longer be met because fewer parts than
+     * it requires can be completed (parts deleted or emptied since it was
+     * set up).
+     *
+     * @param int $completable Parts that can still be completed
+     */
+    public static function format_parts_required_cell(int $required, int $total, int $completable): string {
+        $cell = s($required . ' / ' . $total);
+        if ($required > $completable) {
+            $cell .= \html_writer::div(s(get_string('rule_unmeetable', 'local_asyncwatch', $completable)),
+                'badge badge-warning bg-warning text-dark mt-1');
+        }
+        return $cell;
+    }
+
+    /**
+     * Parts in this course that nobody can complete, because none of their
+     * activities can be completed: all deleted, all with completion turned
+     * off, or none at all. Found from the parts themselves, not from their
+     * activity rows, so a part emptied by the activity-deleted clean-up
+     * still shows. partid => name (plain text), in part order.
+     */
+    public static function get_empty_parts(int $courseid): array {
+        global $DB;
+        $rows = $DB->get_records_sql(
+            "SELECT p.id, p.name
+               FROM {asyncwatch_parts} p
+              WHERE p.courseid = :courseid
+                AND NOT EXISTS (
+                    SELECT 1
+                      FROM {asyncwatch_part_activities} pa
+                      JOIN {course_modules} cm ON cm.id = pa.cmid AND cm.course = p.courseid
+                     WHERE pa.partid = p.id AND cm.completion <> 0 AND cm.deletioninprogress = 0)
+           ORDER BY p.sortorder, p.id",
+            ['courseid' => $courseid]
+        );
+        $out = [];
+        foreach ($rows as $r) {
+            $out[(int)$r->id] = format_string($r->name, true, ['escape' => false]);
+        }
+        return $out;
     }
 
     /**
@@ -295,7 +391,7 @@ class helper {
                     $name = null;
                 }
             }
-            $out[] = (object)['partname' => format_string($r->partname), 'cmid' => (int)$r->cmid,
+            $out[] = (object)['partname' => format_string($r->partname, true, ['escape' => false]), 'cmid' => (int)$r->cmid,
                 'reason' => $reason, 'activityname' => $name];
         }
         return $out;
@@ -304,26 +400,34 @@ class helper {
     /**
      * The report pages' warning listing ignored activities, or '' if none.
      *
-     * @param string|null $coursename Shown as a heading (cross-course report), already formatted
+     * @param string|null $coursename Shown as a heading (cross-course report), plain text
+     * @param bool $show_link Link to the Parts tab (off when already on it)
      */
-    public static function render_untracked_notice(int $courseid, ?string $coursename = null): string {
+    public static function render_untracked_notice(int $courseid, ?string $coursename = null,
+            bool $show_link = true): string {
         global $OUTPUT;
+        $empty = self::get_empty_parts($courseid);
         $items = self::get_untracked_part_activities($courseid);
-        if (empty($items)) {
+        if (empty($items) && empty($empty)) {
             return '';
         }
         $lines = [];
+        // Parts nobody can complete first: they block every learner.
+        foreach ($empty as $name) {
+            $lines[] = \html_writer::tag('li', \html_writer::tag('strong',
+                s(get_string('untracked_emptypart', 'local_asyncwatch', $name))));
+        }
         foreach ($items as $it) {
             $a = (object)['part' => $it->partname, 'activity' => $it->activityname, 'cmid' => $it->cmid];
             $lines[] = \html_writer::tag('li', s(get_string('untracked_' . $it->reason, 'local_asyncwatch', $a)));
         }
         $partsurl = new \moodle_url('/local/asyncwatch/manage.php', ['courseid' => $courseid, 'tab' => 'parts']);
-        $html = \html_writer::tag('strong', $coursename !== null
+        $html = \html_writer::tag('strong', s($coursename !== null
                 ? get_string('untracked_heading_course', 'local_asyncwatch', $coursename)
-                : get_string('untracked_heading', 'local_asyncwatch'))
+                : get_string('untracked_heading', 'local_asyncwatch')))
             . \html_writer::tag('ul', implode('', $lines), ['class' => 'mb-2'])
             . \html_writer::tag('p', get_string('untracked_explain', 'local_asyncwatch'), ['class' => 'mb-1'])
-            . \html_writer::link($partsurl, get_string('untracked_review', 'local_asyncwatch'));
+            . ($show_link ? \html_writer::link($partsurl, get_string('untracked_review', 'local_asyncwatch')) : '');
         return $OUTPUT->notification($html, 'warning', false);
     }
 
@@ -944,7 +1048,18 @@ class helper {
 
         $stats = ['created' => 0, 'skipped' => 0, 'overwritten' => 0, 'renamed' => 0];
 
+        // The candidates come from the browser: keep only activities in this
+        // course that can be completed (external review). A section left
+        // with none makes no part.
+        $trackable = self::get_trackable_cmids($courseid);
+        // Names of parts made earlier in this same run.
+        $made_this_run = [];
+
         foreach ($candidates as $candidate) {
+            $candidate['cmids'] = array_values(array_filter(
+                array_unique(array_map('intval', $candidate['cmids'] ?? [])),
+                function($cmid) use ($trackable) { return !empty($trackable[$cmid]); }
+            ));
             if (!empty($candidate['empty']) || empty($candidate['cmids'])) {
                 continue;
             }
@@ -952,17 +1067,23 @@ class helper {
             $name    = $candidate['name'];
             $existing = $DB->get_record('asyncwatch_parts', ['courseid' => $courseid, 'name' => $name]);
 
+            // Two sections with the same name in one run: "skip" and
+            // "overwrite" are about parts that existed before, so the second
+            // one would otherwise be dropped, or wipe out the part just made
+            // from the first. Give it a numbered name instead.
+            $effective_action = ($existing && isset($made_this_run[$name])) ? 'rename' : $dupe_action;
+
             if ($existing) {
-                if ($dupe_action === 'skip') {
+                if ($effective_action === 'skip') {
                     $stats['skipped']++;
                     continue;
-                } elseif ($dupe_action === 'overwrite') {
+                } elseif ($effective_action === 'overwrite') {
                     // Replace activities on existing part.
                     self::set_part_activities((int)$existing->id, $candidate['cmids']);
                     $DB->set_field('asyncwatch_parts', 'is_auto', 1, ['id' => $existing->id]);
                     $stats['overwritten']++;
                     continue;
-                } elseif ($dupe_action === 'rename') {
+                } elseif ($effective_action === 'rename') {
                     // Append number until unique.
                     $i = 2;
                     while ($DB->record_exists('asyncwatch_parts', ['courseid' => $courseid, 'name' => $name . ' (' . $i . ')'])) {
@@ -983,6 +1104,8 @@ class helper {
             ];
             $partid = (int)$DB->insert_record('asyncwatch_parts', $record);
             self::set_part_activities($partid, $candidate['cmids']);
+            $made_this_run[$candidate['name']] = true;
+            $made_this_run[$name]              = true;
             $stats['created']++;
         }
 

@@ -744,5 +744,32 @@ function xmldb_local_asyncwatch_upgrade($oldversion) {
         upgrade_plugin_savepoint(true, 2026072627, 'local', 'asyncwatch');
     }
 
+    if ($oldversion < 2026072631) {
+
+        // Clear out data for courses deleted before the course_deleted
+        // observer existed (see classes/observer.php). Their parts had no
+        // activities left and their rules failed on every scheduled task
+        // run. Written out here rather than calling helper functions, so
+        // this step keeps working whatever later versions change.
+        $gone = 'NOT IN (SELECT id FROM {course})';
+
+        $orphanrules = "SELECT id FROM {asyncwatch_rules} WHERE courseid $gone";
+        foreach (['asyncwatch_notifications', 'asyncwatch_rule_restrict_groups',
+                  'asyncwatch_rule_restrict_cohorts', 'asyncwatch_rule_overrides',
+                  'asyncwatch_rule_cohort_overrides', 'asyncwatch_rule_extra_recipients'] as $table) {
+            $DB->delete_records_select($table, "ruleid IN ($orphanrules)");
+        }
+        $DB->delete_records_select('asyncwatch_rules', "courseid $gone");
+
+        $DB->delete_records_select('asyncwatch_part_activities',
+            "partid IN (SELECT id FROM {asyncwatch_parts} WHERE courseid $gone)");
+        $DB->delete_records_select('asyncwatch_parts', "courseid $gone");
+
+        $DB->delete_records_select('asyncwatch_ntpl', "courseid $gone");
+        $DB->delete_records_select('asyncwatch_global_rule_courses', "courseid $gone");
+
+        upgrade_plugin_savepoint(true, 2026072631, 'local', 'asyncwatch');
+    }
+
     return true;
 }

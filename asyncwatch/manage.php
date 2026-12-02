@@ -180,9 +180,11 @@ if ($tab === 'rules' && in_array($action, ['addrule', 'editrule'])) {
         }
     }
 
+    // Only people who can see the report: the staff email carries every
+    // learner's progress (external review).
     $extra_recipient_options = [];
     foreach (get_enrolled_users(
-        $context, '', 0,
+        $context, 'local/asyncwatch:viewreport', 0,
         'u.id, u.firstname, u.lastname, u.email, u.firstnamephonetic, '
         . 'u.lastnamephonetic, u.middlename, u.alternatename',
         'u.lastname ASC, u.firstname ASC'
@@ -339,6 +341,10 @@ if ($tab === 'parts') {
         $parts = helper::get_parts($courseid);
         $total = count($parts);
 
+        // Parts nobody can complete, and ignored activities — same warning
+        // as the report, without the link back to this tab.
+        echo helper::render_untracked_notice($courseid, null, false);
+
         echo html_writer::tag('p', get_string('totalparts', 'local_asyncwatch', $total));
 
         if ($total) {
@@ -408,6 +414,7 @@ if ($tab === 'rules') {
     } else {
         $rules       = helper::get_rules($courseid);
         $total_parts = count(helper::get_parts($courseid));
+        $completable_parts = $total_parts - count(helper::get_empty_parts($courseid));
 
         if ($total_parts === 0) {
             echo $OUTPUT->notification(get_string('noparts', 'local_asyncwatch'), 'warning');
@@ -480,7 +487,7 @@ if ($tab === 'rules') {
                     html_writer::checkbox('bulkids[]', $rule->id, false, '', ['class' => 'bulk-checkbox-rules']),
                     format_string($rule->name),
                     $restrict_badge,
-                    $rule->parts_required . ' / ' . $total_parts,
+                    helper::format_parts_required_cell((int)$rule->parts_required, $total_parts, $completable_parts),
                     userdate($rule->deadline, get_string('aw_datetimefmt', 'local_asyncwatch')),
                     $warn_display,
                     $rule->enabled ? '✓' : '✗',

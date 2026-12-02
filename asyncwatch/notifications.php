@@ -42,9 +42,11 @@ $selected_userids = array_map('intval', $recipients['userids'] ?? []);
 // Scoped to this course, not the whole site — a user only needs
 // local/asyncwatch:manage in ONE course to reach this page, so a
 // site-wide user list here was leaking every user's name + email
-// regardless of any connection to this course.
+// regardless of any connection to this course. Only people who can see
+// the report are offered: the staff email carries every learner's
+// progress, so a misclicked student must not be pickable (external review).
 $all_users = get_enrolled_users(
-    $context, '', 0,
+    $context, 'local/asyncwatch:viewreport', 0,
     'u.id, u.firstname, u.lastname, u.email, u.firstnamephonetic, '
     . 'u.lastnamephonetic, u.middlename, u.alternatename',
     'u.lastname ASC, u.firstname ASC'

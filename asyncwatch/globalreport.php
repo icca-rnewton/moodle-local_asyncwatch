@@ -151,7 +151,7 @@ echo $OUTPUT->tabtree($tabs, 'globalreport');
 foreach (array_keys($report_courseids) as $cid) {
     $crec = $DB->get_record('course', ['id' => $cid], 'fullname');
     if ($crec) {
-        echo helper::render_untracked_notice($cid, format_string($crec->fullname));
+        echo helper::render_untracked_notice($cid, format_string($crec->fullname, true, ['escape' => false]));
     }
 }
 
